@@ -1,14 +1,19 @@
 import os
-import json
+import base64
 import random
 import time
 import threading
+import urllib.parse
+import urllib.request
 from flask import Flask
+from pymongo import MongoClient
 import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 # ================= RENDER ENVIRONMENT VARIABLES =================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+MONGO_URI = os.environ.get("MONGO_URI", "").strip()
+
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "9285692184"))
 PRIVATE_GROUP_ID = int(os.environ.get("PRIVATE_GROUP_ID", "-1005669047831"))
 BACKUP_CHANNEL_ID = int(os.environ.get("BACKUP_CHANNEL_ID", "-1005603158620"))
@@ -17,55 +22,83 @@ PUBLIC_CHANNEL_ID = int(os.environ.get("PUBLIC_CHANNEL_ID", "-1005716205706"))
 PUBLIC_CHANNEL_LINK = os.environ.get("PUBLIC_CHANNEL_LINK", "https://t.me/NewHindiMovies_WebSeries26").strip()
 BACKUP_CHANNEL_LINK = os.environ.get("BACKUP_CHANNEL_LINK", "https://t.me/backup_channel26").strip()
 
-# Page 1 Posts (Website Human Verification Pages)
-PAGE_1_POSTS = [
-    "https://www.marwadgraphics.in/2026/12/canva-app-kaise-use-kare-hindi.html",
-    "https://www.marwadgraphics.in/2026/12/pixellab-app-kaise-use-kare.html"
-]
-
-INDEX_FILE = "public_posts_index.json"
+WEBSITE_BASE_URL = "https://www.marwadgraphics.in/"
+AUTO_DELETE_SECONDS = 6 * 3600  # 6 Ghante
+SECRET_SALT = "MG26SEC"
 # ================================================================
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=4)
 app = Flask(__name__)
-index_lock = threading.Lock()
+
+# MongoDB Connection
+mongo_client = MongoClient(MONGO_URI)
+db = mongo_client["marwad_cinema_db"]
+posts_col = db["public_posts"]
+files_col = db["private_files"]
+delete_col = db["pending_deletes"]
+
+posts_col.create_index("msg_id", unique=True)
+files_col.create_index("msg_id", unique=True)
 
 
-# Public channel posts ko load/save karne ke helper functions
-def load_index():
-    if os.path.exists(INDEX_FILE):
-        try:
-            with open(INDEX_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return []
-    return []
+# ================= TOKEN ENCRYPTION & LINK MASKING =================
+def encode_file_token(msg_id: int) -> str:
+    raw = f"{SECRET_SALT}:{msg_id}:{random.randint(100, 999)}".encode("utf-8")
+    key = SECRET_SALT.encode("utf-8")
+    xored = bytes([b ^ key[i % len(key)] for i, b in enumerate(raw)])
+    return base64.urlsafe_b64encode(xored).decode("utf-8").rstrip("=")
 
 
-def save_post_to_index(msg_id, text_content):
-    if not text_content:
-        return
-    clean_text = text_content.strip()
-    title_line = clean_text.splitlines()[0][:80]
-    with index_lock:
-        data = load_index()
-        data = [item for item in data if item.get("msg_id") != msg_id]
-        data.append({
-            "msg_id": msg_id,
-            "title": title_line,
-            "search_text": clean_text.lower()
-        })
-        with open(INDEX_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+def decode_file_token(token: str):
+    try:
+        padded = token + "=" * (-len(token) % 4)
+        xored = base64.urlsafe_b64decode(padded.encode("utf-8"))
+        key = SECRET_SALT.encode("utf-8")
+        raw = bytes([b ^ key[i % len(key)] for i, b in enumerate(xored)]).decode("utf-8")
+        parts = raw.split(":")
+        if len(parts) == 3 and parts[0] == SECRET_SALT:
+            return int(parts[1])
+    except Exception:
+        pass
+    if token.isdigit():
+        return int(token)
+    return None
 
 
-# Cron-job.org ke ping ke liye route (Render 24x7 uptime)
+def mask_url_with_shortener(long_url: str) -> str:
+    """Domain name chhupane ke liye clean random short link banata hai (is.gd / TinyURL)"""
+    encoded_url = urllib.parse.quote(long_url, safe="")
+    # Primary: is.gd (Direct instant redirect, koi ad/preview page nahi)
+    try:
+        api_url = f"https://is.gd/create.php?format=simple&url={encoded_url}"
+        req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            short = resp.read().decode("utf-8").strip()
+            if short.startswith("http"):
+                return short
+    except Exception:
+        pass
+
+    # Backup: TinyURL API
+    try:
+        api_url = f"https://tinyurl.com/api-create.php?url={encoded_url}"
+        req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            short = resp.read().decode("utf-8").strip()
+            if short.startswith("http"):
+                return short
+    except Exception:
+        pass
+
+    return long_url
+# ===================================================================
+
+
 @app.route("/")
 def health_check():
-    return "MarwadGraphics Funnel & Search Bot is Active 24x7!", 200
+    return "MarwadGraphics Masked Funnel Bot is Live 24x7!", 200
 
 
-# Check karein ki user ne Public aur Backup dono channels join kiye hain ya nahi
 def is_user_subscribed(user_id):
     for channel_id in (PUBLIC_CHANNEL_ID, BACKUP_CHANNEL_ID):
         try:
@@ -77,20 +110,33 @@ def is_user_subscribed(user_id):
     return True
 
 
-# 15 minute (900 seconds) baad messages delete karne ka background worker
-def delete_messages_later(chat_id, message_ids, delay=900):
-    time.sleep(delay)
-    for msg_id in message_ids:
+def persistent_delete_worker():
+    while True:
         try:
-            bot.delete_message(chat_id, msg_id)
+            now = time.time()
+            expired_tasks = list(delete_col.find({"delete_at": {"$lte": now}}))
+            for task in expired_tasks:
+                chat_id = task["chat_id"]
+                for m_id in task.get("message_ids", []):
+                    try:
+                        bot.delete_message(chat_id, m_id)
+                    except Exception:
+                        pass
+                delete_col.delete_one({"_id": task["_id"]})
         except Exception:
             pass
+        time.sleep(60)
 
 
-# Private Group se bina forward tag ke file bhejne ka function
-def deliver_movie_file(chat_id, file_param):
+def deliver_movie_file(chat_id, token_param):
+    clean_token = token_param.replace("file_", "", 1)
+    msg_id = decode_file_token(clean_token)
+
+    if not msg_id:
+        bot.send_message(chat_id, "❌ Invalid ya expire link! Kripya channel se dobara link kholein.")
+        return
+
     try:
-        msg_id = int(file_param.replace("file_", ""))
         sent_file = bot.copy_message(
             chat_id=chat_id,
             from_chat_id=PRIVATE_GROUP_ID,
@@ -99,32 +145,31 @@ def deliver_movie_file(chat_id, file_param):
         )
         warn_msg = bot.send_message(
             chat_id,
-            "⚠️ **Important:** Yeh file 15 minute me auto-delete ho jayegi. Kripya jaldi dekh lein ya save kar lein!",
+            "⏳ **Note:** Yeh file **6 ghante (6 Hours)** me automatically delete ho jayegi. Kripya aaram se download kar lein ya save kar lein!",
             parse_mode="Markdown"
         )
-        threading.Thread(
-            target=delete_messages_later,
-            args=(chat_id, [sent_file.message_id, warn_msg.message_id], 900),
-            daemon=True
-        ).start()
+        delete_col.insert_one({
+            "chat_id": chat_id,
+            "message_ids": [sent_file.message_id, warn_msg.message_id],
+            "delete_at": time.time() + AUTO_DELETE_SECONDS
+        })
     except Exception:
         bot.send_message(
             chat_id,
-            "❌ Sorry! Yeh file ab available nahi hai ya link expire ho chuka hai."
+            "❌ Sorry! Yeh file ab storage me available nahi hai ya link galat hai."
         )
 
 
-# Force-Subscribe message + buttons bhejna
-def send_force_sub_message(chat_id, file_param):
+def send_force_sub_message(chat_id, token_param):
     markup = InlineKeyboardMarkup(row_width=1)
     markup.add(
         InlineKeyboardButton("📢 Join Main Channel", url=PUBLIC_CHANNEL_LINK),
         InlineKeyboardButton("🛡️ Join Backup Channel (Zaroori)", url=BACKUP_CHANNEL_LINK),
-        InlineKeyboardButton("✅ Maine Join Kar Liya (Get File)", callback_data=f"verify_{file_param}")
+        InlineKeyboardButton("✅ Maine Join Kar Liya (Get File)", callback_data=f"verify_{token_param}")
     )
     bot.send_message(
         chat_id,
-        "🔒 **File Locked!**\n\n"
+        "🔒 **File Access Locked!**\n\n"
         "Aapki movie/series taiyar hai, lekin file paane ke liye pehle hamare **Main Channel** aur **Backup Channel** dono ko join karna zaroori hai.\n\n"
         "👇 Dono join karne ke baad **'Maine Join Kar Liya'** button dabayein:",
         reply_markup=markup,
@@ -132,14 +177,13 @@ def send_force_sub_message(chat_id, file_param):
     )
 
 
-# 1. PRIVATE GROUP me movie/series dalne par website link banana aur Admin ko bhejna
+# 1. PRIVATE GROUP me movie/series dalne par Masked Short Link banana
 @bot.message_handler(
     func=lambda m: m.chat.id == PRIVATE_GROUP_ID and (not m.from_user or not m.from_user.is_bot),
     content_types=["video", "document", "audio", "photo"]
 )
 def on_private_group_upload(message):
     try:
-        # Agar kisi aur jagah se forward kiya hai to forward tag hatakar clean copy banayein
         if message.forward_date or message.forward_from or message.forward_from_chat:
             clean_msg = bot.copy_message(
                 chat_id=PRIVATE_GROUP_ID,
@@ -151,32 +195,61 @@ def on_private_group_upload(message):
         else:
             target_id = message.message_id
 
-        chosen_post = random.choice(PAGE_1_POSTS)
-        separator = "&" if "?" in chosen_post else "?"
-        final_link = f"{chosen_post}{separator}id={target_id}"
+        enc_token = encode_file_token(target_id)
+        full_website_link = f"{WEBSITE_BASE_URL}?v={enc_token}"
+        masked_link = mask_url_with_shortener(full_website_link)
+
+        files_col.update_one(
+            {"msg_id": target_id},
+            {"$set": {
+                "msg_id": target_id,
+                "token": enc_token,
+                "full_link": full_website_link,
+                "masked_link": masked_link,
+                "caption": (message.caption or "Media File")[:120],
+                "created_at": time.time()
+            }},
+            upsert=True
+        )
 
         bot.send_message(
             ADMIN_ID,
-            f"🎬 **New File Link Ready!**\n\n"
-            f"Is link ko copy karke Public Channel ke poster/details post me lagayein:\n"
-            f"`{final_link}`",
+            f"🔐 **Masked Link Ready (Domain Hidden)!**\n\n"
+            f"Public Channel me yeh link lagayein:\n"
+            f"`{masked_link}`\n\n"
+            f"_(Direct Backup Link: `{full_website_link}`)_",
             parse_mode="Markdown"
         )
     except Exception as e:
         bot.send_message(ADMIN_ID, f"⚠️ Private Group Error: {e}")
 
 
-# 2. PUBLIC CHANNEL me koi bhi naya post dalte hi use search index me save karna
+# 2. PUBLIC CHANNEL me naya post dalte hi MongoDB me save karna
+def save_public_post_mongo(msg_id, text_content):
+    if not text_content:
+        return
+    clean_text = text_content.strip()
+    title_line = clean_text.splitlines()[0][:85]
+    posts_col.update_one(
+        {"msg_id": msg_id},
+        {"$set": {
+            "msg_id": msg_id,
+            "title": title_line,
+            "search_text": clean_text.lower(),
+            "updated_at": time.time()
+        }},
+        upsert=True
+    )
+
+
 @bot.channel_post_handler(content_types=["photo", "video", "document", "text"])
 def on_public_channel_post(message):
     if message.chat.id != PUBLIC_CHANNEL_ID:
         return
     text_data = message.caption or message.text or ""
-    if text_data:
-        save_post_to_index(message.message_id, text_data)
+    save_public_post_mongo(message.message_id, text_data)
 
 
-# Admin agar purane Public Channel posts ko bot me forward kare to wo bhi index ho jayenge
 @bot.message_handler(
     func=lambda m: m.chat.type == "private"
     and m.from_user.id == ADMIN_ID
@@ -188,23 +261,22 @@ def on_admin_forward_public_post(message):
     text_data = message.caption or message.text or ""
     orig_id = message.forward_from_message_id
     if orig_id and text_data:
-        save_post_to_index(orig_id, text_data)
-        bot.reply_to(message, f"✅ Public Post (ID: {orig_id}) search index me add ho gaya!")
+        save_public_post_mongo(orig_id, text_data)
+        total_indexed = posts_col.count_documents({})
+        bot.reply_to(message, f"✅ Public Post (ID: {orig_id}) MongoDB me save ho gaya! (Total Saved: {total_indexed})")
 
 
 # 3. /start COMMAND
 @bot.message_handler(commands=["start"])
 def on_start(message):
     parts = message.text.split(maxsplit=1)
-    # Agar user website se ghumkar aaya hai (?start=file_123)
     if len(parts) > 1 and parts[1].startswith("file_"):
-        file_param = parts[1].strip()
+        token_param = parts[1].strip()
         if is_user_subscribed(message.from_user.id):
-            deliver_movie_file(message.chat.id, file_param)
+            deliver_movie_file(message.chat.id, token_param)
         else:
-            send_force_sub_message(message.chat.id, file_param)
+            send_force_sub_message(message.chat.id, token_param)
     else:
-        # Agar user seedha search karke bot start karta hai
         markup = InlineKeyboardMarkup()
         markup.add(InlineKeyboardButton("📢 Join Main Channel", url=PUBLIC_CHANNEL_LINK))
         bot.send_message(
@@ -216,17 +288,16 @@ def on_start(message):
         )
 
 
-# "Maine Join Kar Liya" button dabane par verification
 @bot.callback_query_handler(func=lambda call: call.data.startswith("verify_"))
 def on_verify_click(call):
-    file_param = call.data.replace("verify_", "", 1)
+    token_param = call.data.replace("verify_", "", 1)
     if is_user_subscribed(call.from_user.id):
         bot.answer_callback_query(call.id, "✅ Verified! File bheji ja rahi hai...")
         try:
             bot.delete_message(call.message.chat.id, call.message.message_id)
         except Exception:
             pass
-        deliver_movie_file(call.message.chat.id, file_param)
+        deliver_movie_file(call.message.chat.id, token_param)
     else:
         bot.answer_callback_query(
             call.id,
@@ -235,7 +306,6 @@ def on_verify_click(call):
         )
 
 
-# Jab user search result ke button par click kare to Public Channel ki post bhejna
 @bot.callback_query_handler(func=lambda call: call.data.startswith("pubpost_"))
 def on_send_public_post(call):
     try:
@@ -250,7 +320,7 @@ def on_send_public_post(call):
         bot.answer_callback_query(call.id, "❌ Yeh post ab channel me available nahi hai.", show_alert=True)
 
 
-# 4. USER SEARCH HANDLER (Jab user bot me movie/series ka naam type kare)
+# 4. USER SEARCH HANDLER
 @bot.message_handler(
     func=lambda m: m.chat.type == "private" and m.text and not m.text.startswith("/"),
     content_types=["text"]
@@ -261,16 +331,12 @@ def on_user_search(message):
         bot.reply_to(message, "✍️ Kripya movie ya web series ka poora naam likhein.")
         return
 
-    keywords = query.split()
-    all_posts = load_index()
-    matches = []
+    keywords = [kw for kw in query.split() if len(kw) >= 2]
+    if not keywords:
+        keywords = [query]
 
-    for item in reversed(all_posts):
-        search_blob = item.get("search_text", "")
-        if all(kw in search_blob for kw in keywords):
-            matches.append(item)
-        if len(matches) >= 6:
-            break
+    mongo_filter = {"$and": [{"search_text": {"$regex": kw, "$options": "i"}} for kw in keywords]}
+    matches = list(posts_col.find(mongo_filter).sort("msg_id", -1).limit(6))
 
     if not matches:
         markup = InlineKeyboardMarkup()
@@ -285,7 +351,6 @@ def on_user_search(message):
         )
         return
 
-    # Agar exact 1 match mile to seedha Public Channel wala poster+details+website link bhej dein
     if len(matches) == 1:
         try:
             bot.copy_message(
@@ -297,7 +362,6 @@ def on_user_search(message):
         except Exception:
             pass
 
-    # Agar ek se zyada parts/seasons milen to buttons dikhayein
     markup = InlineKeyboardMarkup(row_width=1)
     for item in matches:
         btn_title = item.get("title", "Open Post")
@@ -320,6 +384,7 @@ def start_polling():
 
 
 if __name__ == "__main__":
+    threading.Thread(target=persistent_delete_worker, daemon=True).start()
     threading.Thread(target=start_polling, daemon=True).start()
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)

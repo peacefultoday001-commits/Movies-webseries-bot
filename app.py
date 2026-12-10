@@ -7,26 +7,24 @@ from flask import Flask
 import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 
-# ================= CONFIGURATION (TUMHARI ASLI IDs) =================
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "AAPKA_BOT_TOKEN_YAHAN_DALEIN")
+# ================= RENDER ENVIRONMENT VARIABLES =================
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "9285692184"))
+PRIVATE_GROUP_ID = int(os.environ.get("PRIVATE_GROUP_ID", "-1005669047831"))
+BACKUP_CHANNEL_ID = int(os.environ.get("BACKUP_CHANNEL_ID", "-1005603158620"))
+PUBLIC_CHANNEL_ID = int(os.environ.get("PUBLIC_CHANNEL_ID", "-1005716205706"))
 
-ADMIN_ID = 9285692184
-PRIVATE_GROUP_ID = -1005669047831
-BACKUP_CHANNEL_ID = -1005603158620
-PUBLIC_CHANNEL_ID = -1005716205706
+PUBLIC_CHANNEL_LINK = os.environ.get("PUBLIC_CHANNEL_LINK", "https://t.me/NewHindiMovies_WebSeries26").strip()
+BACKUP_CHANNEL_LINK = os.environ.get("BACKUP_CHANNEL_LINK", "https://t.me/backup_channel26").strip()
 
-# Apne Public aur Backup Channel ke Links dalein
-PUBLIC_CHANNEL_LINK = os.environ.get("PUBLIC_CHANNEL_LINK", "https://t.me/AapkaPublicChannel")
-BACKUP_CHANNEL_LINK = os.environ.get("BACKUP_CHANNEL_LINK", "https://t.me/+AapkaBackupInviteLink")
-
-# Page 1 Posts (Website Verification Pages)
+# Page 1 Posts (Website Human Verification Pages)
 PAGE_1_POSTS = [
     "https://www.marwadgraphics.in/2026/12/canva-app-kaise-use-kare-hindi.html",
     "https://www.marwadgraphics.in/2026/12/pixellab-app-kaise-use-kare.html"
 ]
 
 INDEX_FILE = "public_posts_index.json"
-# =====================================================================
+# ================================================================
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=4)
 app = Flask(__name__)
@@ -51,7 +49,6 @@ def save_post_to_index(msg_id, text_content):
     title_line = clean_text.splitlines()[0][:80]
     with index_lock:
         data = load_index()
-        # Agar pehle se same msg_id hai to update karein
         data = [item for item in data if item.get("msg_id") != msg_id]
         data.append({
             "msg_id": msg_id,
@@ -62,7 +59,7 @@ def save_post_to_index(msg_id, text_content):
             json.dump(data, f, ensure_ascii=False, indent=2)
 
 
-# Cron-job.org keep-alive route
+# Cron-job.org ke ping ke liye route (Render 24x7 uptime)
 @app.route("/")
 def health_check():
     return "MarwadGraphics Funnel & Search Bot is Active 24x7!", 200
@@ -135,13 +132,14 @@ def send_force_sub_message(chat_id, file_param):
     )
 
 
-# 1. PRIVATE GROUP me movie/series dalne par website link banana
+# 1. PRIVATE GROUP me movie/series dalne par website link banana aur Admin ko bhejna
 @bot.message_handler(
     func=lambda m: m.chat.id == PRIVATE_GROUP_ID and (not m.from_user or not m.from_user.is_bot),
     content_types=["video", "document", "audio", "photo"]
 )
 def on_private_group_upload(message):
     try:
+        # Agar kisi aur jagah se forward kiya hai to forward tag hatakar clean copy banayein
         if message.forward_date or message.forward_from or message.forward_from_chat:
             clean_msg = bot.copy_message(
                 chat_id=PRIVATE_GROUP_ID,
@@ -160,7 +158,7 @@ def on_private_group_upload(message):
         bot.send_message(
             ADMIN_ID,
             f"🎬 **New File Link Ready!**\n\n"
-            f"Is link ko copy karke Public Channel ke poster/post me lagayein:\n"
+            f"Is link ko copy karke Public Channel ke poster/details post me lagayein:\n"
             f"`{final_link}`",
             parse_mode="Markdown"
         )
@@ -198,7 +196,7 @@ def on_admin_forward_public_post(message):
 @bot.message_handler(commands=["start"])
 def on_start(message):
     parts = message.text.split(maxsplit=1)
-    # Agar user website ke Download Now button se aaya hai (?start=file_123)
+    # Agar user website se ghumkar aaya hai (?start=file_123)
     if len(parts) > 1 and parts[1].startswith("file_"):
         file_param = parts[1].strip()
         if is_user_subscribed(message.from_user.id):
@@ -208,10 +206,10 @@ def on_start(message):
     else:
         # Agar user seedha search karke bot start karta hai
         markup = InlineKeyboardMarkup()
-        markup.add(InlineKeyboardButton("📢 Join Official Channel", url=PUBLIC_CHANNEL_LINK))
+        markup.add(InlineKeyboardButton("📢 Join Main Channel", url=PUBLIC_CHANNEL_LINK))
         bot.send_message(
             message.chat.id,
-            "🎬 **Welcome to Marwad Cinema Bot!**\n\n"
+            "🎬 **Welcome to New Hindi Movies & Web Series Bot!**\n\n"
             "Kisi bhi **Movie ya Web Series** ko paane ke liye uska **naam likh kar yahan bhejein** (jaise: *Panchayat*, *Jailer 2*, *Dr Hassan*) 👇",
             reply_markup=markup,
             parse_mode="Markdown"
@@ -249,7 +247,7 @@ def on_send_public_post(call):
             message_id=pub_msg_id
         )
     except Exception:
-        bot.answer_callback_query(call.id, "❌ Yeh post ab channel me उपलब्ध nahi hai.", show_alert=True)
+        bot.answer_callback_query(call.id, "❌ Yeh post ab channel me available nahi hai.", show_alert=True)
 
 
 # 4. USER SEARCH HANDLER (Jab user bot me movie/series ka naam type kare)
@@ -267,7 +265,7 @@ def on_user_search(message):
     all_posts = load_index()
     matches = []
 
-    for item in reversed(all_posts):  # Latest posts pehle dikhayein
+    for item in reversed(all_posts):
         search_blob = item.get("search_text", "")
         if all(kw in search_blob for kw in keywords):
             matches.append(item)
@@ -276,18 +274,18 @@ def on_user_search(message):
 
     if not matches:
         markup = InlineKeyboardMarkup()
-        markup.add(InlineKeyboardButton("📢 Check Main Channel", url=PUBLIC_CHANNEL_LINK))
+        markup.add(InlineKeyboardButton("📢 Open Main Channel & Search", url=PUBLIC_CHANNEL_LINK))
         bot.reply_to(
             message,
             f"😕 **'{message.text}'** ke naam se abhi koi post nahi mili.\n\n"
             f"• Spelling check karke sirf movie ka main naam likhein.\n"
-            f"• Ya hamare Main Channel par latest uploads dekhein:",
+            f"• Ya hamare Main Channel par jaakar direct search karein:",
             reply_markup=markup,
             parse_mode="Markdown"
         )
         return
 
-    # Agar exact 1 match mile to seedha Public Channel wala poster+link bhej dein
+    # Agar exact 1 match mile to seedha Public Channel wala poster+details+website link bhej dein
     if len(matches) == 1:
         try:
             bot.copy_message(

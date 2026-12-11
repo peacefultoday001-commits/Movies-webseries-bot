@@ -23,12 +23,17 @@ PUBLIC_CHANNEL_LINK = os.environ.get("PUBLIC_CHANNEL_LINK", "https://t.me/NewHin
 BACKUP_CHANNEL_LINK = os.environ.get("BACKUP_CHANNEL_LINK", "https://t.me/backup_channel26").strip()
 
 WEBSITE_BASE_URL = "https://www.marwadgraphics.in/"
-AUTO_DELETE_SECONDS = 6 * 3600  # 6 Ghante
+AUTO_DELETE_SECONDS = 6 * 3600  # 6 Hours
 SECRET_SALT = "MG26SEC"
 # ================================================================
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=4)
 app = Flask(__name__)
+
+try:
+    SELF_BOT_ID = bot.get_me().id
+except Exception:
+    SELF_BOT_ID = int(BOT_TOKEN.split(":")[0]) if ":" in BOT_TOKEN else 0
 
 # MongoDB Connection
 mongo_client = MongoClient(MONGO_URI)
@@ -66,9 +71,7 @@ def decode_file_token(token: str):
 
 
 def mask_url_with_shortener(long_url: str) -> str:
-    """Domain name chhupane ke liye clean random short link banata hai (is.gd / TinyURL)"""
     encoded_url = urllib.parse.quote(long_url, safe="")
-    # Primary: is.gd (Direct instant redirect, koi ad/preview page nahi)
     try:
         api_url = f"https://is.gd/create.php?format=simple&url={encoded_url}"
         req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
@@ -79,7 +82,6 @@ def mask_url_with_shortener(long_url: str) -> str:
     except Exception:
         pass
 
-    # Backup: TinyURL API
     try:
         api_url = f"https://tinyurl.com/api-create.php?url={encoded_url}"
         req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
@@ -91,6 +93,43 @@ def mask_url_with_shortener(long_url: str) -> str:
         pass
 
     return long_url
+
+
+def extract_media_title(message) -> str:
+    """Video, document, audio ya caption se exact file ka naam nikalta hai"""
+    file_name = None
+    file_size_mb = None
+
+    if message.document:
+        file_name = message.document.file_name
+        if message.document.file_size:
+            file_size_mb = round(message.document.file_size / (1024 * 1024), 1)
+    elif message.video:
+        file_name = message.video.file_name
+        if message.video.file_size:
+            file_size_mb = round(message.video.file_size / (1024 * 1024), 1)
+    elif message.audio:
+        file_name = message.audio.file_name or message.audio.title
+        if message.audio.file_size:
+            file_size_mb = round(message.audio.file_size / (1024 * 1024), 1)
+
+    caption_first_line = ""
+    if message.caption:
+        caption_first_line = message.caption.strip().splitlines()[0][:100]
+
+    if file_name and caption_first_line and file_name.lower() not in caption_first_line.lower():
+        title = f"{file_name} ({caption_first_line})"
+    elif file_name:
+        title = file_name
+    elif caption_first_line:
+        title = caption_first_line
+    else:
+        title = "Unnamed Media File"
+
+    if file_size_mb:
+        title = f"{title} [{file_size_mb} MB]"
+
+    return title
 # ===================================================================
 
 
@@ -133,7 +172,12 @@ def deliver_movie_file(chat_id, token_param):
     msg_id = decode_file_token(clean_token)
 
     if not msg_id:
-        bot.send_message(chat_id, "❌ Invalid ya expire link! Kripya channel se dobara link kholein.")
+        bot.send_message(
+            chat_id,
+            "❌ **Invalid or Expired Link!**\n"
+            "_Yeh link expire ho chuka hai ya galat hai, kripya channel se dobara kholein._",
+            parse_mode="Markdown"
+        )
         return
 
     try:
@@ -145,7 +189,8 @@ def deliver_movie_file(chat_id, token_param):
         )
         warn_msg = bot.send_message(
             chat_id,
-            "⏳ **Note:** Yeh file **6 ghante (6 Hours)** me automatically delete ho jayegi. Kripya aaram se download kar lein ya save kar lein!",
+            "⏳ **Auto-Delete Notice:** This file will be deleted automatically in **6 Hours**.\n"
+            "_Yeh file 6 ghante me apne aap delete ho jayegi, kripya jaldi download ya save kar lein._",
             parse_mode="Markdown"
         )
         delete_col.insert_one({
@@ -156,7 +201,9 @@ def deliver_movie_file(chat_id, token_param):
     except Exception:
         bot.send_message(
             chat_id,
-            "❌ Sorry! Yeh file ab storage me available nahi hai ya link galat hai."
+            "❌ **File Not Found!**\n"
+            "_Sorry, yeh file ab available nahi hai ya delete ho chuki hai._",
+            parse_mode="Markdown"
         )
 
 
@@ -164,33 +211,46 @@ def send_force_sub_message(chat_id, token_param):
     markup = InlineKeyboardMarkup(row_width=1)
     markup.add(
         InlineKeyboardButton("📢 Join Main Channel", url=PUBLIC_CHANNEL_LINK),
-        InlineKeyboardButton("🛡️ Join Backup Channel (Zaroori)", url=BACKUP_CHANNEL_LINK),
-        InlineKeyboardButton("✅ Maine Join Kar Liya (Get File)", callback_data=f"verify_{token_param}")
+        InlineKeyboardButton("🛡️ Join Backup Channel", url=BACKUP_CHANNEL_LINK),
+        InlineKeyboardButton("✅ I Have Joined • Get File", callback_data=f"verify_{token_param}")
     )
     bot.send_message(
         chat_id,
-        "🔒 **File Access Locked!**\n\n"
-        "Aapki movie/series taiyar hai, lekin file paane ke liye pehle hamare **Main Channel** aur **Backup Channel** dono ko join karna zaroori hai.\n\n"
-        "👇 Dono join karne ke baad **'Maine Join Kar Liya'** button dabayein:",
+        "🔒 **File Access Locked**\n\n"
+        "Please join both our **Main Channel** and **Backup Channel** to unlock your file, then tap the button below.\n"
+        "_File paane ke liye pehle Main aur Backup dono channels join karein aur neeche diye button par click karein._",
         reply_markup=markup,
         parse_mode="Markdown"
     )
 
 
-# 1. PRIVATE GROUP me movie/series dalne par Masked Short Link banana
+# 1. PRIVATE GROUP me koi bhi admin file dale to File Name + Masked Link Admin ID par bhejna
+def is_valid_private_upload(m):
+    if m.chat.id != PRIVATE_GROUP_ID:
+        return False
+    if m.from_user and m.from_user.id == SELF_BOT_ID:
+        return False
+    return True
+
+
 @bot.message_handler(
-    func=lambda m: m.chat.id == PRIVATE_GROUP_ID and (not m.from_user or not m.from_user.is_bot),
+    func=is_valid_private_upload,
     content_types=["video", "document", "audio", "photo"]
 )
 def on_private_group_upload(message):
     try:
+        file_title = extract_media_title(message)
+
         if message.forward_date or message.forward_from or message.forward_from_chat:
             clean_msg = bot.copy_message(
                 chat_id=PRIVATE_GROUP_ID,
                 from_chat_id=PRIVATE_GROUP_ID,
                 message_id=message.message_id
             )
-            bot.delete_message(PRIVATE_GROUP_ID, message.message_id)
+            try:
+                bot.delete_message(PRIVATE_GROUP_ID, message.message_id)
+            except Exception:
+                pass
             target_id = clean_msg.message_id
         else:
             target_id = message.message_id
@@ -203,25 +263,31 @@ def on_private_group_upload(message):
             {"msg_id": target_id},
             {"$set": {
                 "msg_id": target_id,
+                "file_name": file_title,
                 "token": enc_token,
                 "full_link": full_website_link,
                 "masked_link": masked_link,
-                "caption": (message.caption or "Media File")[:120],
                 "created_at": time.time()
             }},
             upsert=True
         )
 
+        # Markdown characters (_, *, `) ko clean rakhne ke liye safe text formatting
+        safe_title = file_title.replace("`", "'").replace("*", "").replace("_", " ")
+
         bot.send_message(
             ADMIN_ID,
-            f"🔐 **Masked Link Ready (Domain Hidden)!**\n\n"
-            f"Public Channel me yeh link lagayein:\n"
+            f"🎬 **File:** `{safe_title}`\n\n"
+            f"🔗 **Public Channel Link:**\n"
             f"`{masked_link}`\n\n"
-            f"_(Direct Backup Link: `{full_website_link}`)_",
+            f"_Backup Link:_ `{full_website_link}`",
             parse_mode="Markdown"
         )
     except Exception as e:
-        bot.send_message(ADMIN_ID, f"⚠️ Private Group Error: {e}")
+        try:
+            bot.send_message(ADMIN_ID, f"⚠️ Private Group Error: {e}")
+        except Exception:
+            pass
 
 
 # 2. PUBLIC CHANNEL me naya post dalte hi MongoDB me save karna
@@ -263,7 +329,12 @@ def on_admin_forward_public_post(message):
     if orig_id and text_data:
         save_public_post_mongo(orig_id, text_data)
         total_indexed = posts_col.count_documents({})
-        bot.reply_to(message, f"✅ Public Post (ID: {orig_id}) MongoDB me save ho gaya! (Total Saved: {total_indexed})")
+        bot.reply_to(
+            message,
+            f"✅ **Post Saved to Search Index!** (Total: {total_indexed})\n"
+            f"_Yeh post ab search results me dikhega._",
+            parse_mode="Markdown"
+        )
 
 
 # 3. /start COMMAND
@@ -281,8 +352,9 @@ def on_start(message):
         markup.add(InlineKeyboardButton("📢 Join Main Channel", url=PUBLIC_CHANNEL_LINK))
         bot.send_message(
             message.chat.id,
-            "🎬 **Welcome to New Hindi Movies & Web Series Bot!**\n\n"
-            "Kisi bhi **Movie ya Web Series** ko paane ke liye uska **naam likh kar yahan bhejein** (jaise: *Panchayat*, *Jailer 2*, *Dr Hassan*) 👇",
+            "🎬 **Welcome to New Hindi Movies & Web Series Bot**\n\n"
+            "Type and send any **Movie or Web Series name** to search and get its link.\n"
+            "_Kisi bhi movie ya web series ka naam likh kar bhejein aur turant link paayein._",
             reply_markup=markup,
             parse_mode="Markdown"
         )
@@ -292,7 +364,7 @@ def on_start(message):
 def on_verify_click(call):
     token_param = call.data.replace("verify_", "", 1)
     if is_user_subscribed(call.from_user.id):
-        bot.answer_callback_query(call.id, "✅ Verified! File bheji ja rahi hai...")
+        bot.answer_callback_query(call.id, "✅ Verified! Sending file...")
         try:
             bot.delete_message(call.message.chat.id, call.message.message_id)
         except Exception:
@@ -301,7 +373,7 @@ def on_verify_click(call):
     else:
         bot.answer_callback_query(
             call.id,
-            "❌ Aapne abhi tak Main aur Backup dono channels join nahi kiye hain!",
+            "❌ Please join both Main & Backup channels first!\nPehle dono channels join karein.",
             show_alert=True
         )
 
@@ -310,14 +382,18 @@ def on_verify_click(call):
 def on_send_public_post(call):
     try:
         pub_msg_id = int(call.data.replace("pubpost_", "", 1))
-        bot.answer_callback_query(call.id, "📩 Post bheji ja rahi hai...")
+        bot.answer_callback_query(call.id, "📩 Sending post...")
         bot.copy_message(
             chat_id=call.message.chat.id,
             from_chat_id=PUBLIC_CHANNEL_ID,
             message_id=pub_msg_id
         )
     except Exception:
-        bot.answer_callback_query(call.id, "❌ Yeh post ab channel me available nahi hai.", show_alert=True)
+        bot.answer_callback_query(
+            call.id,
+            "❌ Post unavailable.\nYeh post ab channel me available nahi hai.",
+            show_alert=True
+        )
 
 
 # 4. USER SEARCH HANDLER
@@ -328,7 +404,12 @@ def on_send_public_post(call):
 def on_user_search(message):
     query = message.text.strip().lower()
     if len(query) < 2:
-        bot.reply_to(message, "✍️ Kripya movie ya web series ka poora naam likhein.")
+        bot.reply_to(
+            message,
+            "✍️ **Please enter a valid movie or series name.**\n"
+            "_Kripya movie ya web series ka poora naam likhein._",
+            parse_mode="Markdown"
+        )
         return
 
     keywords = [kw for kw in query.split() if len(kw) >= 2]
@@ -340,12 +421,12 @@ def on_user_search(message):
 
     if not matches:
         markup = InlineKeyboardMarkup()
-        markup.add(InlineKeyboardButton("📢 Open Main Channel & Search", url=PUBLIC_CHANNEL_LINK))
+        markup.add(InlineKeyboardButton("📢 Browse Main Channel", url=PUBLIC_CHANNEL_LINK))
         bot.reply_to(
             message,
-            f"😕 **'{message.text}'** ke naam se abhi koi post nahi mili.\n\n"
-            f"• Spelling check karke sirf movie ka main naam likhein.\n"
-            f"• Ya hamare Main Channel par jaakar direct search karein:",
+            f"😕 **No results found for '{message.text}'**\n"
+            f"Check the spelling or browse our Main Channel directly.\n"
+            f"_Is naam se koi post nahi mili, spelling check karein ya channel par dekhein._",
             reply_markup=markup,
             parse_mode="Markdown"
         )
@@ -369,7 +450,8 @@ def on_user_search(message):
 
     bot.reply_to(
         message,
-        f"🔍 **'{message.text}'** ke liye yeh results mile hain — neeche click karke link lein:",
+        f"🔍 **Search Results for '{message.text}'**\n"
+        f"_Neeche click karke apna post aur download link lein:_",
         reply_markup=markup,
         parse_mode="Markdown"
     )

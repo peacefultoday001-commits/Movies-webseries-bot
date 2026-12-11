@@ -6,7 +6,8 @@ import random
 import time
 import threading
 import urllib.parse
-import urllib.request
+import requests
+from bs4 import BeautifulSoup
 from flask import Flask
 from pymongo import MongoClient
 import telebot
@@ -16,6 +17,7 @@ from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 MONGO_URI = os.environ.get("MONGO_URI", "").strip()
 OMDB_API_KEY = os.environ.get("OMDB_API_KEY", "").strip()
+SCRAPE_SOURCE_URL = os.environ.get("SCRAPE_SOURCE_URL", "").strip()  # Apni 2nd movie website ka URL yahan ya Render me dalein
 
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "9285692184"))
 PRIVATE_GROUP_ID = int(os.environ.get("PRIVATE_GROUP_ID", "-1005669047831"))
@@ -77,36 +79,35 @@ def decode_file_token(token: str):
 def mask_url_with_shortener(long_url: str) -> str:
     encoded_url = urllib.parse.quote(long_url, safe="")
     try:
-        api_url = f"https://is.gd/create.php?format=simple&url={encoded_url}"
-        req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=6) as resp:
-            short = resp.read().decode("utf-8").strip()
-            if short.startswith("http"):
-                return short
+        resp = requests.get(
+            f"https://is.gd/create.php?format=simple&url={encoded_url}",
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=6
+        )
+        short = resp.text.strip()
+        if short.startswith("http"):
+            return short
     except Exception:
         pass
 
     try:
-        api_url = f"https://tinyurl.com/api-create.php?url={encoded_url}"
-        req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=6) as resp:
-            short = resp.read().decode("utf-8").strip()
-            if short.startswith("http"):
-                return short
+        resp = requests.get(
+            f"https://tinyurl.com/api-create.php?url={encoded_url}",
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=6
+        )
+        short = resp.text.strip()
+        if short.startswith("http"):
+            return short
     except Exception:
         pass
 
     return long_url
 
 
-# ================= SMART METADATA, POSTER & HTML POST BUILDER =================
+# ================= SECOND WEBSITE SCRAPER + OMDB FALLBACK =================
 def html_escape(text: str) -> str:
-    return (
-        str(text)
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-    )
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def format_bytes(size_bytes):
@@ -118,54 +119,142 @@ def format_bytes(size_bytes):
     return f"{round(mb, 1)}MB"
 
 
-def fetch_itunes_fallback_poster(clean_title: str) -> str:
-    """Agar OMDb par poster na mile to iTunes Movies API se HD poster nikalta hai"""
+def scrape_from_second_website(clean_title: str) -> dict:
+    """Apni second website se sirf Poster, Title, Rating, Genre aur Storyline nikalta hai (URL leak kiye bina)"""
+    if not SCRAPE_SOURCE_URL:
+        return {}
+
+    base_url = SCRAPE_SOURCE_URL.rstrip("/")
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    query = urllib.parse.quote(clean_title)
+    search_url = f"{base_url}/?s={query}"
+
     try:
-        q = urllib.parse.quote(clean_title)
-        url = f"https://itunes.apple.com/search?term={q}&media=movie&limit=1"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            results = data.get("results", [])
-            if results and results[0].get("artworkUrl100"):
-                return results[0]["artworkUrl100"].replace("100x100bb", "600x900bb")
+        res = requests.get(search_url, headers=headers, timeout=10)
+        soup = BeautifulSoup(res.text, "html.parser")
+
+        first_word = clean_title.lower().split()[0]
+        movie_page_url = None
+
+        for a_tag in soup.find_all("a", href=True):
+            href = a_tag["href"]
+            link_text = a_tag.get_text(" ", strip=True).lower()
+            title_attr = (a_tag.get("title") or "").lower()
+            if base_url in href and href.rstrip("/") != base_url and "/tag/" not in href and "/category/" not in href:
+                if first_word in link_text or first_word in title_attr:
+                    movie_page_url = href
+                    break
+
+        if not movie_page_url:
+            return {}
+
+        page_res = requests.get(movie_page_url, headers=headers, timeout=10)
+        page_soup = BeautifulSoup(page_res.text, "html.parser")
+        page_text = page_soup.get_text("\n", strip=True)
+
+        # 1. Poster nikalna
+        poster = ""
+        og_img = page_soup.find("meta", property="og:image")
+        if og_img and og_img.get("content"):
+            poster = og_img["content"].strip()
+        else:
+            for img in page_soup.find_all("img", src=True):
+                src = img["src"]
+                if any(ext in src.lower() for ext in [".jpg", ".jpeg", ".png", ".webp"]) and "logo" not in src.lower():
+                    poster = urllib.parse.urljoin(base_url, src)
+                    break
+
+        # 2. IMDb Rating nikalna (agar page par likhi ho)
+        rating = ""
+        rating_match = re.search(r"IMDb\s*Rating\s*[:\-]?\s*(\d+(?:\.\d+)?(?:/10)?)", page_text, flags=re.IGNORECASE)
+        if rating_match:
+            r_val = rating_match.group(1)
+            rating = r_val if "/10" in r_val else f"{r_val}/10"
+
+        # 3. Genre nikalna
+        genre = ""
+        genre_match = re.search(r"Genre\s*[:\-]\s*([^\n]+)", page_text, flags=re.IGNORECASE)
+        if genre_match:
+            genre = genre_match.group(1).strip()[:60]
+
+        # 4. Storyline / Description nikalna
+        plot = ""
+        story_match = re.search(r"(?:Storyline|Synopsis|Plot)\s*[:\-]\s*([^\n]{30,450})", page_text, flags=re.IGNORECASE)
+        if story_match:
+            plot = story_match.group(1).strip()
+        else:
+            og_desc = page_soup.find("meta", property="og:description")
+            if og_desc and og_desc.get("content"):
+                plot = og_desc["content"].strip()
+
+        # Kisi bhi description me agar second website ka domain aa gaya ho to saaf kar dein
+        domain_host = urllib.parse.urlparse(base_url).netloc
+        if domain_host and plot:
+            plot = re.sub(re.escape(domain_host), "", plot, flags=re.IGNORECASE).strip()
+
+        return {
+            "poster": poster,
+            "rating": rating,
+            "genre": genre,
+            "plot": plot,
+            "source": "2nd Website"
+        }
     except Exception:
-        pass
-    return ""
+        return {}
 
 
 def fetch_movie_metadata(clean_title: str, year: str = "") -> dict:
-    """OMDb API se Poster URL, IMDb Rating, Genre aur Storyline lata hai"""
-    meta = {"rating": "8.4/10", "genre": "Action, Drama, Thriller", "plot": "", "poster": ""}
-    if OMDB_API_KEY:
+    """Pehle apni 2nd website se details uthata hai, jo missing ho wo OMDb/iTunes se bhar leta hai"""
+    meta = {"rating": "8.4/10", "genre": "Action, Drama, Thriller", "plot": "", "poster": "", "source": "Default"}
+
+    # Step 1: Apni Second Website se scrape karein
+    scraped = scrape_from_second_website(clean_title)
+    if scraped:
+        if scraped.get("poster"):
+            meta["poster"] = scraped["poster"]
+        if scraped.get("rating"):
+            meta["rating"] = scraped["rating"]
+        if scraped.get("genre"):
+            meta["genre"] = scraped["genre"]
+        if scraped.get("plot"):
+            meta["plot"] = scraped["plot"]
+        if any([scraped.get("poster"), scraped.get("plot"), scraped.get("genre")]):
+            meta["source"] = "2nd Website ✅"
+
+    # Step 2: Agar koi field missing reh gayi ho to OMDb API se fill karein
+    if OMDB_API_KEY and (not meta["poster"] or not meta["plot"] or meta["rating"] == "8.4/10"):
         try:
             q = urllib.parse.quote(clean_title)
             y_param = f"&y={year}" if year else ""
-            url = f"http://www.omdbapi.com/?t={q}{y_param}&plot=short&apikey={OMDB_API_KEY}"
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=6) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                if data.get("Response") == "True":
-                    if data.get("imdbRating") and data.get("imdbRating") != "N/A":
-                        meta["rating"] = f"{data['imdbRating']}/10"
-                    if data.get("Genre") and data.get("Genre") != "N/A":
-                        meta["genre"] = data["Genre"]
-                    if data.get("Plot") and data.get("Plot") != "N/A":
-                        meta["plot"] = data["Plot"]
-                    if data.get("Poster") and data.get("Poster") != "N/A":
-                        # High-res poster URL upgrade
-                        meta["poster"] = data["Poster"].replace("SX300", "SX800")
+            res = requests.get(f"http://www.omdbapi.com/?t={q}{y_param}&plot=short&apikey={OMDB_API_KEY}", timeout=6)
+            data = res.json()
+            if data.get("Response") == "True":
+                if meta["rating"] == "8.4/10" and data.get("imdbRating") not in (None, "N/A"):
+                    meta["rating"] = f"{data['imdbRating']}/10"
+                if meta["genre"] == "Action, Drama, Thriller" and data.get("Genre") not in (None, "N/A"):
+                    meta["genre"] = data["Genre"]
+                if not meta["plot"] and data.get("Plot") not in (None, "N/A"):
+                    meta["plot"] = data["Plot"]
+                if not meta["poster"] and data.get("Poster") not in (None, "N/A"):
+                    meta["poster"] = data["Poster"].replace("SX300", "SX800")
         except Exception:
             pass
 
+    # Step 3: Agar poster abhi bhi na mile to iTunes fallback
     if not meta["poster"]:
-        meta["poster"] = fetch_itunes_fallback_poster(clean_title)
+        try:
+            q = urllib.parse.quote(clean_title)
+            res = requests.get(f"https://itunes.apple.com/search?term={q}&media=movie&limit=1", timeout=5)
+            results = res.json().get("results", [])
+            if results and results[0].get("artworkUrl100"):
+                meta["poster"] = results[0]["artworkUrl100"].replace("100x100bb", "600x900bb")
+        except Exception:
+            pass
 
     return meta
 
 
 def build_auto_channel_post(message, masked_link: str) -> tuple:
-    """File se details + poster nikal kar HTML Public Channel Post banata hai"""
     raw_name = ""
     size_bytes = 0
 
@@ -223,35 +312,36 @@ def build_auto_channel_post(message, masked_link: str) -> tuple:
         else f"{clean_title} अब फुल HD क्वालिटी और साफ़ ऑडियो के साथ उपलब्ध है। अभी नीचे दिए लिंक से डाउनलोड करें..."
     )
 
-    # Telegram Photo Caption limit 1024 characters hoti hai, isliye storyline safe length me rakhein
-    if len(story_str) > 380:
-        story_str = story_str[:377].rsplit(" ", 1)[0] + "..."
+    if len(story_str) > 360:
+        story_str = story_str[:357].rsplit(" ", 1)[0] + "..."
 
     plain_search_text = f"{display_title} — {tag_suffix}\n{genre_str}\n{story_str}"
 
     html_caption = (
+        f"🔥 <b>NEW EXCLUSIVE RELEASE • HD PRINT</b> 🔥\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
         f"🎬 <b>{html_escape(display_title)} — {tag_suffix}</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"⭐ <b>IMDb Rating:</b> {html_escape(rating_str)}\n"
-        f"🎭 <b>Genre:</b> {html_escape(genre_str)}\n"
+        f"⭐ <b>IMDb:</b> {html_escape(rating_str)}  |  🎭 <b>Genre:</b> {html_escape(genre_str)}\n"
         f"🔊 <b>Audio:</b> {html_escape(audio_str)}\n"
-        f"🎞️ <b>Quality:</b> {html_escape(quality_str)}\n"
-        f"📦 <b>Size:</b> {html_escape(size_str)}\n\n"
-        f"🔥 <b>Storyline:</b> {html_escape(story_str)}\n\n"
-        f"⚡ <b>Direct Fast Download Link 👇</b>\n"
-        f"👉 <a href=\"{html_escape(masked_link)}\"><b>Click here</b></a>\n\n"
+        f"🎞️ <b>Print:</b> {html_escape(quality_str)} (Clean Print)\n"
+        f"📦 <b>File Size:</b> {html_escape(size_str)}\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"⚠️ <i>Note: लिंक पर क्लिक करके 'Continue' दबाते ही सीधा टेलीग्राम पर फाइल मिल जाएगी।</i>\n\n"
+        f"📖 <b>Story:</b> <i>{html_escape(story_str)}</i>\n\n"
+        f"🚀 <b>DIRECT TELEGRAM FILE (NO ZIP • FAST SERVER)</b>\n"
+        f"👇 <b>Tap Below to Get Instant File</b> 👇\n"
+        f"👉 <a href=\"{html_escape(masked_link)}\"><b>⚡ DOWNLOAD NOW [HD FAST SERVER] ⚡</b></a>\n\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"💡 <i>How to Open: लिंक पर क्लिक करके 'Continue' दबाते ही फाइल सीधा टेलीग्राम पर मिल जाएगी।</i>\n"
         f"📢 <b>Join Main Channel:</b> {PUBLIC_CHANNEL_USERNAME}"
     )
 
-    return display_title, meta["poster"], html_caption, plain_search_text
+    return display_title, meta["poster"], html_caption, plain_search_text, meta["source"]
 # ===================================================================
 
 
 @app.route("/")
 def health_check():
-    return "MarwadGraphics Auto-Post Funnel Bot is Live 24x7!", 200
+    return "MarwadGraphics Auto-Post Scraper Bot is Live 24x7!", 200
 
 
 def is_user_subscribed(user_id):
@@ -357,7 +447,7 @@ def save_public_post_mongo(msg_id, text_content):
     )
 
 
-# 1. PRIVATE GROUP me file dalte hi AUTO-POST to PUBLIC CHANNEL
+# 1. PRIVATE GROUP me file dalte hi 2nd Website se Details + Poster lekar Public Channel me AUTO-POST
 def is_valid_private_upload(m):
     if m.chat.id != PRIVATE_GROUP_ID:
         return False
@@ -390,9 +480,8 @@ def on_private_group_upload(message):
         full_website_link = f"{WEBSITE_BASE_URL}?v={enc_token}"
         masked_link = mask_url_with_shortener(full_website_link)
 
-        display_title, poster_url, html_caption, plain_search_text = build_auto_channel_post(message, masked_link)
+        display_title, poster_url, html_caption, plain_search_text, data_source = build_auto_channel_post(message, masked_link)
 
-        # Public Channel me seedha Poster + Clickable Link Post karna
         posted_msg = None
         poster_attached = False
 
@@ -416,7 +505,6 @@ def on_private_group_upload(message):
                 disable_web_page_preview=True
             )
 
-        # Search Index me save karein taaki user bot me search kar sake
         save_public_post_mongo(posted_msg.message_id, plain_search_text)
 
         files_col.update_one(
@@ -433,12 +521,13 @@ def on_private_group_upload(message):
             upsert=True
         )
 
-        poster_status = "With Auto-Poster ✅" if poster_attached else "Without Poster ⚠️ (IMDb par poster nahi mila, aap channel me edit karke photo laga sakte hain)"
+        poster_status = "With Auto-Poster ✅" if poster_attached else "Without Poster ⚠️"
 
         bot.send_message(
             ADMIN_ID,
             f"🚀 **Auto-Posted to Public Channel!**\n\n"
             f"🎬 **Title:** `{display_title}`\n"
+            f"🌐 **Details Source:** {data_source}\n"
             f"🖼️ **Poster:** {poster_status}\n"
             f"🔗 **Masked Link:** `{masked_link}`",
             parse_mode="Markdown",

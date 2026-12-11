@@ -15,7 +15,7 @@ from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 # ================= RENDER ENVIRONMENT VARIABLES =================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 MONGO_URI = os.environ.get("MONGO_URI", "").strip()
-OMDB_API_KEY = os.environ.get("OMDB_API_KEY", "").strip()  # Optional: Free key from omdbapi.com
+OMDB_API_KEY = os.environ.get("OMDB_API_KEY", "").strip()
 
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "9285692184"))
 PRIVATE_GROUP_ID = int(os.environ.get("PRIVATE_GROUP_ID", "-1005669047831"))
@@ -99,7 +99,16 @@ def mask_url_with_shortener(long_url: str) -> str:
     return long_url
 
 
-# ================= SMART METADATA & POST BUILDER =================
+# ================= SMART METADATA, POSTER & HTML POST BUILDER =================
+def html_escape(text: str) -> str:
+    return (
+        str(text)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
 def format_bytes(size_bytes):
     if not size_bytes:
         return "HD File"
@@ -109,28 +118,54 @@ def format_bytes(size_bytes):
     return f"{round(mb, 1)}MB"
 
 
-def fetch_imdb_details(clean_title: str, year: str = ""):
-    if not OMDB_API_KEY:
-        return None
+def fetch_itunes_fallback_poster(clean_title: str) -> str:
+    """Agar OMDb par poster na mile to iTunes Movies API se HD poster nikalta hai"""
     try:
         q = urllib.parse.quote(clean_title)
-        y_param = f"&y={year}" if year else ""
-        url = f"http://www.omdbapi.com/?t={q}{y_param}&plot=short&apikey={OMDB_API_KEY}"
+        url = f"https://itunes.apple.com/search?term={q}&media=movie&limit=1"
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            if data.get("Response") == "True":
-                return {
-                    "rating": f"{data.get('imdbRating', '8.2')}/10" if data.get("imdbRating") != "N/A" else "8.2/10",
-                    "genre": data.get("Genre", "Drama, Thriller"),
-                    "plot": data.get("Plot", "") if data.get("Plot") != "N/A" else ""
-                }
+            results = data.get("results", [])
+            if results and results[0].get("artworkUrl100"):
+                return results[0]["artworkUrl100"].replace("100x100bb", "600x900bb")
     except Exception:
         pass
-    return None
+    return ""
 
 
-def build_formatted_channel_post(message, masked_link: str) -> tuple:
+def fetch_movie_metadata(clean_title: str, year: str = "") -> dict:
+    """OMDb API se Poster URL, IMDb Rating, Genre aur Storyline lata hai"""
+    meta = {"rating": "8.4/10", "genre": "Action, Drama, Thriller", "plot": "", "poster": ""}
+    if OMDB_API_KEY:
+        try:
+            q = urllib.parse.quote(clean_title)
+            y_param = f"&y={year}" if year else ""
+            url = f"http://www.omdbapi.com/?t={q}{y_param}&plot=short&apikey={OMDB_API_KEY}"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                if data.get("Response") == "True":
+                    if data.get("imdbRating") and data.get("imdbRating") != "N/A":
+                        meta["rating"] = f"{data['imdbRating']}/10"
+                    if data.get("Genre") and data.get("Genre") != "N/A":
+                        meta["genre"] = data["Genre"]
+                    if data.get("Plot") and data.get("Plot") != "N/A":
+                        meta["plot"] = data["Plot"]
+                    if data.get("Poster") and data.get("Poster") != "N/A":
+                        # High-res poster URL upgrade
+                        meta["poster"] = data["Poster"].replace("SX300", "SX800")
+        except Exception:
+            pass
+
+    if not meta["poster"]:
+        meta["poster"] = fetch_itunes_fallback_poster(clean_title)
+
+    return meta
+
+
+def build_auto_channel_post(message, masked_link: str) -> tuple:
+    """File se details + poster nikal kar HTML Public Channel Post banata hai"""
     raw_name = ""
     size_bytes = 0
 
@@ -179,37 +214,44 @@ def build_formatted_channel_post(message, masked_link: str) -> tuple:
     tag_suffix = "Full Episodes" if se_tag else "Full Movie HD"
     size_str = format_bytes(size_bytes)
 
-    imdb_data = fetch_imdb_details(clean_title, year)
-    rating_str = imdb_data["rating"] if imdb_data else "8.4/10"
-    genre_str = imdb_data["genre"] if imdb_data else ("Drama, Suspense, Thriller" if se_tag else "Action, Drama, Thriller")
+    meta = fetch_movie_metadata(clean_title, year)
+    rating_str = meta["rating"]
+    genre_str = meta["genre"] if meta["genre"] else ("Drama, Suspense, Thriller" if se_tag else "Action, Drama, Thriller")
     story_str = (
-        imdb_data["plot"]
-        if (imdb_data and imdb_data.get("plot"))
+        meta["plot"]
+        if meta.get("plot")
         else f"{clean_title} अब फुल HD क्वालिटी और साफ़ ऑडियो के साथ उपलब्ध है। अभी नीचे दिए लिंक से डाउनलोड करें..."
     )
 
-    post_text = (
-        f"🎬 {display_title} — {tag_suffix}\n"
+    # Telegram Photo Caption limit 1024 characters hoti hai, isliye storyline safe length me rakhein
+    if len(story_str) > 380:
+        story_str = story_str[:377].rsplit(" ", 1)[0] + "..."
+
+    plain_search_text = f"{display_title} — {tag_suffix}\n{genre_str}\n{story_str}"
+
+    html_caption = (
+        f"🎬 <b>{html_escape(display_title)} — {tag_suffix}</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"⭐ IMDb Rating: {rating_str}\n"
-        f"🎭 Genre: {genre_str}\n"
-        f"🔊 Audio: {audio_str}\n"
-        f"🎞️ Quality: {quality_str}\n"
-        f"📦 Size: {size_str}\n\n"
-        f"🔥 Storyline: {story_str}\n\n"
-        f"⚡ Direct Fast Download Link 👇\n"
-        f"👉 {masked_link}\n\n"
+        f"⭐ <b>IMDb Rating:</b> {html_escape(rating_str)}\n"
+        f"🎭 <b>Genre:</b> {html_escape(genre_str)}\n"
+        f"🔊 <b>Audio:</b> {html_escape(audio_str)}\n"
+        f"🎞️ <b>Quality:</b> {html_escape(quality_str)}\n"
+        f"📦 <b>Size:</b> {html_escape(size_str)}\n\n"
+        f"🔥 <b>Storyline:</b> {html_escape(story_str)}\n\n"
+        f"⚡ <b>Direct Fast Download Link 👇</b>\n"
+        f"👉 <a href=\"{html_escape(masked_link)}\"><b>Click here</b></a>\n\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"⚠️ Note: लिंक पर क्लिक करके 'Continue' दबाते ही सीधा टेलीग्राम पर फाइल मिल जाएगी।\n"
-        f"📢 Join Main Channel: {PUBLIC_CHANNEL_USERNAME}"
+        f"⚠️ <i>Note: लिंक पर क्लिक करके 'Continue' दबाते ही सीधा टेलीग्राम पर फाइल मिल जाएगी।</i>\n\n"
+        f"📢 <b>Join Main Channel:</b> {PUBLIC_CHANNEL_USERNAME}"
     )
-    return display_title, post_text
+
+    return display_title, meta["poster"], html_caption, plain_search_text
 # ===================================================================
 
 
 @app.route("/")
 def health_check():
-    return "MarwadGraphics Masked Funnel Bot is Live 24x7!", 200
+    return "MarwadGraphics Auto-Post Funnel Bot is Live 24x7!", 200
 
 
 def is_user_subscribed(user_id):
@@ -298,7 +340,24 @@ def send_force_sub_message(chat_id, token_param):
     )
 
 
-# 1. PRIVATE GROUP me koi bhi admin file dale to Ready-to-Paste Post Admin ID par bhejna
+def save_public_post_mongo(msg_id, text_content):
+    if not text_content:
+        return
+    clean_text = text_content.strip()
+    title_line = clean_text.splitlines()[0][:85]
+    posts_col.update_one(
+        {"msg_id": msg_id},
+        {"$set": {
+            "msg_id": msg_id,
+            "title": title_line,
+            "search_text": clean_text.lower(),
+            "updated_at": time.time()
+        }},
+        upsert=True
+    )
+
+
+# 1. PRIVATE GROUP me file dalte hi AUTO-POST to PUBLIC CHANNEL
 def is_valid_private_upload(m):
     if m.chat.id != PRIVATE_GROUP_ID:
         return False
@@ -331,12 +390,40 @@ def on_private_group_upload(message):
         full_website_link = f"{WEBSITE_BASE_URL}?v={enc_token}"
         masked_link = mask_url_with_shortener(full_website_link)
 
-        display_title, ready_post = build_formatted_channel_post(message, masked_link)
+        display_title, poster_url, html_caption, plain_search_text = build_auto_channel_post(message, masked_link)
+
+        # Public Channel me seedha Poster + Clickable Link Post karna
+        posted_msg = None
+        poster_attached = False
+
+        if poster_url:
+            try:
+                posted_msg = bot.send_photo(
+                    chat_id=PUBLIC_CHANNEL_ID,
+                    photo=poster_url,
+                    caption=html_caption,
+                    parse_mode="HTML"
+                )
+                poster_attached = True
+            except Exception:
+                poster_attached = False
+
+        if not posted_msg:
+            posted_msg = bot.send_message(
+                chat_id=PUBLIC_CHANNEL_ID,
+                text=html_caption,
+                parse_mode="HTML",
+                disable_web_page_preview=True
+            )
+
+        # Search Index me save karein taaki user bot me search kar sake
+        save_public_post_mongo(posted_msg.message_id, plain_search_text)
 
         files_col.update_one(
             {"msg_id": target_id},
             {"$set": {
                 "msg_id": target_id,
+                "public_msg_id": posted_msg.message_id,
                 "file_name": display_title,
                 "token": enc_token,
                 "full_link": full_website_link,
@@ -346,41 +433,25 @@ def on_private_group_upload(message):
             upsert=True
         )
 
-        bot.send_message(ADMIN_ID, ready_post, disable_web_page_preview=True)
+        poster_status = "With Auto-Poster ✅" if poster_attached else "Without Poster ⚠️ (IMDb par poster nahi mila, aap channel me edit karke photo laga sakte hain)"
 
         bot.send_message(
             ADMIN_ID,
-            f"✅ **Post Ready for:** `{display_title}`\n"
-            f"_ऊपर वाले मैसेज को कॉपी करके पोस्टर के साथ पब्लिक चैनल में पेस्ट कर दें।_\n"
-            f"Backup Link: `{full_website_link}`",
+            f"🚀 **Auto-Posted to Public Channel!**\n\n"
+            f"🎬 **Title:** `{display_title}`\n"
+            f"🖼️ **Poster:** {poster_status}\n"
+            f"🔗 **Masked Link:** `{masked_link}`",
             parse_mode="Markdown",
             disable_web_page_preview=True
         )
     except Exception as e:
         try:
-            bot.send_message(ADMIN_ID, f"⚠️ Private Group Error: {e}")
+            bot.send_message(ADMIN_ID, f"⚠️ Auto-Post Error: {e}")
         except Exception:
             pass
 
 
-# 2. PUBLIC CHANNEL me naya post dalte hi MongoDB me save karna
-def save_public_post_mongo(msg_id, text_content):
-    if not text_content:
-        return
-    clean_text = text_content.strip()
-    title_line = clean_text.splitlines()[0][:85]
-    posts_col.update_one(
-        {"msg_id": msg_id},
-        {"$set": {
-            "msg_id": msg_id,
-            "title": title_line,
-            "search_text": clean_text.lower(),
-            "updated_at": time.time()
-        }},
-        upsert=True
-    )
-
-
+# 2. PUBLIC CHANNEL me manual post dalne par bhi MongoDB me save karna
 @bot.channel_post_handler(content_types=["photo", "video", "document", "text"])
 def on_public_channel_post(message):
     if message.chat.id != PUBLIC_CHANNEL_ID:

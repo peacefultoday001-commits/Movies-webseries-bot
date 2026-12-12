@@ -16,8 +16,6 @@ from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 # ================= RENDER ENVIRONMENT VARIABLES =================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 MONGO_URI = os.environ.get("MONGO_URI", "").strip()
-OMDB_API_KEY = os.environ.get("OMDB_API_KEY", "").strip()
-SCRAPE_SOURCE_URL = os.environ.get("SCRAPE_SOURCE_URL", "").strip()
 HOW_TO_DOWNLOAD_LINK = os.environ.get("HOW_TO_DOWNLOAD_LINK", "https://t.me/NewHindiMovies_WebSeries26").strip()
 
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "9285692184"))
@@ -55,8 +53,12 @@ posts_col.create_index("msg_id", unique=True)
 files_col.create_index("msg_id", unique=True)
 movies_col.create_index("movie_key", unique=True)
 
-# Private group me alag se bheje gaye movie page link ko temporarily hold karne ke liye
-PENDING_SCRAPE_LINK = {"url": "", "ts": 0.0}
+# Private group me bheje gaye single link ka scraped data hold karne ke liye
+PENDING_LINK_DATA = {
+    "url": "",
+    "scraped": None,
+    "ts": 0.0
+}
 
 
 # ================= TOKEN ENCRYPTION & LINK MASKING =================
@@ -112,7 +114,7 @@ def mask_url_with_shortener(long_url: str) -> str:
     return long_url
 
 
-# ================= METADATA SCRAPER (DETAILS ONLY, NO POSTER) =================
+# ================= SINGLE-URL SCRAPER (POSTER + ALL DETAILS) =================
 def html_escape(text: str) -> str:
     return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -126,6 +128,147 @@ def format_bytes(size_bytes):
     return f"{round(mb, 1)}MB"
 
 
+def get_browser_session(referer: str = ""):
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9,hi;q=0.8",
+        "Connection": "keep-alive",
+        "Upgrade-Insecure-Requests": "1",
+    })
+    if referer:
+        session.headers["Referer"] = referer
+    return session
+
+
+def extract_field_by_label(lines: list, label_pattern: str, multiline: bool = False) -> str:
+    stop_labels = re.compile(
+        r"^(?:NAME|MOVIE\s*NAME|TITLE|GENRE|GENRES|DURATION|RUNTIME|RELEASE\s*YEAR|YEAR|LANGUAGE|AUDIO|SIZE|QUALITY|STARCAST|STAR\s*CAST|CAST|DESCRIPTION|STORYLINE|SYNOPSIS|PLOT|STORY|DOWNLOAD)\s*[:\-–]",
+        re.I
+    )
+    for idx, line in enumerate(lines):
+        m = re.match(rf"^(?:{label_pattern})\s*[:\-–]+\s*(.*)$", line, flags=re.I)
+        if m:
+            inline_val = m.group(1).strip()
+            collected = []
+            if inline_val:
+                collected.append(inline_val)
+
+            lookahead = 10 if multiline else 2
+            for j in range(idx + 1, min(idx + 1 + lookahead, len(lines))):
+                nxt = lines[j].strip()
+                if not nxt or stop_labels.match(nxt):
+                    break
+                if not multiline and collected:
+                    break
+                collected.append(nxt)
+
+            result = " ".join(collected).strip()
+            if result:
+                return result
+    return ""
+
+
+def scrape_only_given_url(page_url: str) -> dict:
+    """Sirf us ek diye gaye link ko scrape karke Poster + All Details nikalta hai"""
+    parsed_u = urllib.parse.urlparse(page_url)
+    base_url = f"{parsed_u.scheme}://{parsed_u.netloc}"
+    domain_host = parsed_u.netloc
+    session = get_browser_session(referer=base_url)
+
+    try:
+        res = session.get(page_url, timeout=25)
+        if res.status_code != 200:
+            return {"ok": False, "error": f"HTTP {res.status_code}"}
+
+        soup = BeautifulSoup(res.text, "html.parser")
+
+        h1_tag = soup.find("h1")
+        page_h1 = h1_tag.get_text(" ", strip=True) if h1_tag else ""
+
+        # 1. Poster Image Extract + Download Bytes
+        poster_url = ""
+        for prop in [("property", "og:image"), ("name", "twitter:image"), ("property", "og:image:secure_url")]:
+            meta_img = soup.find("meta", attrs={prop[0]: prop[1]})
+            if meta_img and meta_img.get("content"):
+                cand = urllib.parse.urljoin(page_url, meta_img["content"].strip())
+                if cand.startswith("http") and "logo" not in cand.lower():
+                    poster_url = cand
+                    break
+
+        if not poster_url:
+            for img in soup.find_all("img"):
+                for attr in ("data-src", "data-lazy-src", "data-original", "data-full-url", "src"):
+                    val = img.get(attr)
+                    if not val or val.startswith("data:image"):
+                        continue
+                    cand = urllib.parse.urljoin(page_url, val.strip())
+                    low = cand.lower()
+                    if any(bad in low for bad in ["logo", "icon", "avatar", "banner", "ads", "telegram", "whatsapp", "spinner", "1x1", "flag"]):
+                        continue
+                    if any(ext in low for ext in [".jpg", ".jpeg", ".png", ".webp"]) or "poster" in low or "upload" in low or "image" in low:
+                        poster_url = cand
+                        break
+                if poster_url:
+                    break
+
+        poster_bytes = None
+        if poster_url:
+            try:
+                img_r = session.get(poster_url, headers={"Referer": page_url}, timeout=20)
+                if img_r.status_code == 200 and len(img_r.content) > 2500:
+                    poster_bytes = img_r.content
+            except Exception:
+                poster_bytes = None
+
+        # 2. Clean HTML & Extract All Text Labels
+        for junk in soup(["script", "style", "nav", "footer"]):
+            junk.decompose()
+
+        raw_lines = [ln.strip() for ln in soup.get_text("\n").splitlines() if ln.strip()]
+
+        site_name = extract_field_by_label(raw_lines, r"NAME|MOVIE\s*NAME|TITLE", multiline=False) or page_h1
+        genre = extract_field_by_label(raw_lines, r"GENRE|GENRES|CATEGORY", multiline=False)
+        duration = extract_field_by_label(raw_lines, r"DURATION|RUNTIME|TIME", multiline=False)
+        rel_year = extract_field_by_label(raw_lines, r"RELEASE\s*YEAR|YEAR", multiline=False)
+        language = extract_field_by_label(raw_lines, r"LANGUAGE|AUDIO", multiline=False)
+        starcast = extract_field_by_label(raw_lines, r"STARCAST|STAR\s*CAST|CAST|ACTORS", multiline=True)
+        description = extract_field_by_label(raw_lines, r"DESCRIPTION|STORYLINE|SYNOPSIS|PLOT|STORY", multiline=True)
+        rating = extract_field_by_label(raw_lines, r"IMDB\s*RATING|RATING|IMDB", multiline=False)
+
+        if not description:
+            for p in soup.find_all(["p", "div"]):
+                txt = p.get_text(" ", strip=True)
+                if 65 <= len(txt) <= 700 and not any(bad in txt.lower() for bad in ["download", "telegram", "click here", "480p", "720p", "1080p", "copyright", "disclaimer"]):
+                    description = txt
+                    break
+
+        if rating and "/10" not in rating and re.match(r"^\d+(\.\d+)?$", rating):
+            rating = f"{rating}/10"
+
+        if domain_host and description:
+            description = re.sub(re.escape(domain_host), "", description, flags=re.I).strip()
+
+        return {
+            "ok": True,
+            "site_name": site_name,
+            "genre": genre or "Action, Drama, Thriller",
+            "duration": duration or "2h 15min",
+            "year": rel_year or "2026",
+            "language": language or "Hindi",
+            "starcast": starcast,
+            "description": description,
+            "rating": rating or "8.4/10",
+            "poster_url": poster_url,
+            "poster_bytes": poster_bytes,
+        }
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+# ================= MULTI-QUALITY PARSER & SAME-POST MERGE =================
+QUALITY_ORDER = {"480p": 1, "720p": 2, "1080p": 3, "2160p": 4, "4K": 5, "HD": 6}
 STOPWORDS = {"the", "a", "an", "of", "in", "on", "at", "to", "for", "and", "or", "is", "movie", "full", "hd", "hindi", "bollywood", "dubbed", "esub", "esubs"}
 
 
@@ -141,170 +284,12 @@ def compute_match_score(query_title: str, candidate_text: str, year: str = "") -
         return 0
     cand_tokens = set(re.findall(r"[a-zA-Z0-9]+", candidate_text.lower()))
     matched = sum(1 for w in core_words if w in cand_tokens)
-    if matched == 0:
-        return 0
-    if (matched / len(core_words)) < 0.6:
+    if matched == 0 or (matched / len(core_words)) < 0.6:
         return 0
     score = int((matched / len(core_words)) * 100) + (matched * 10)
     if year and year in cand_tokens:
         score += 20
     return score
-
-
-def get_browser_session(referer: str = ""):
-    session = requests.Session()
-    session.headers.update({
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9,hi;q=0.8",
-    })
-    if referer:
-        session.headers["Referer"] = referer
-    return session
-
-
-def extract_field_by_label(lines: list, label_pattern: str) -> str:
-    stop_labels = re.compile(
-        r"^(?:NAME|MOVIE\s*NAME|GENRE|DURATION|RELEASE\s*YEAR|YEAR|LANGUAGE|AUDIO|SIZE|QUALITY|STARCAST|CAST|DESCRIPTION|STORYLINE|SYNOPSIS|PLOT|DOWNLOAD)\s*[:\-–]",
-        re.I
-    )
-    for idx, line in enumerate(lines):
-        m = re.match(rf"^(?:{label_pattern})\s*[:\-–]+\s*(.*)$", line, flags=re.I)
-        if m:
-            inline_val = m.group(1).strip()
-            if inline_val:
-                return inline_val
-            if idx + 1 < len(lines):
-                nxt = lines[idx + 1].strip()
-                if nxt and not stop_labels.match(nxt):
-                    return nxt
-    return ""
-
-
-def parse_single_movie_page(session, page_url: str) -> dict:
-    res = session.get(page_url, timeout=20)
-    if res.status_code != 200:
-        return {"error": f"HTTP {res.status_code}"}
-
-    soup = BeautifulSoup(res.text, "html.parser")
-    h1_tag = soup.find("h1")
-    page_h1 = h1_tag.get_text(" ", strip=True) if h1_tag else ""
-
-    for junk in soup(["script", "style", "nav", "footer"]):
-        junk.decompose()
-
-    raw_lines = [ln.strip() for ln in soup.get_text("\n").splitlines() if ln.strip()]
-
-    site_name = extract_field_by_label(raw_lines, r"NAME|MOVIE\s*NAME|TITLE") or page_h1
-    genre = extract_field_by_label(raw_lines, r"GENRE|GENRES|CATEGORY")
-    duration = extract_field_by_label(raw_lines, r"DURATION|RUNTIME|TIME")
-    language = extract_field_by_label(raw_lines, r"LANGUAGE|AUDIO")
-    rating = extract_field_by_label(raw_lines, r"IMDB\s*RATING|RATING|IMDB")
-
-    if rating and "/10" not in rating and re.match(r"^\d+(\.\d+)?$", rating):
-        rating = f"{rating}/10"
-
-    return {
-        "site_name": site_name,
-        "genre": genre,
-        "duration": duration,
-        "language": language,
-        "rating": rating,
-        "found": bool(site_name or genre or duration or language)
-    }
-
-
-def collect_details_only(clean_title: str, year: str, direct_url: str = "") -> dict:
-    meta = {
-        "site_name": "",
-        "rating": "8.4/10",
-        "genre": "Action, Drama, Thriller",
-        "duration": "2h 15min",
-        "language": "Hindi",
-        "source": "Default"
-    }
-
-    base_url = SCRAPE_SOURCE_URL.rstrip("/") if SCRAPE_SOURCE_URL else ""
-    session = get_browser_session(referer=base_url or direct_url)
-
-    # 1. Direct URL (pehle group me bheja gaya link ya caption link)
-    if direct_url:
-        try:
-            d = parse_single_movie_page(session, direct_url)
-            if d.get("found"):
-                for k in ("site_name", "genre", "duration", "language", "rating"):
-                    if d.get(k):
-                        meta[k] = d[k]
-                meta["source"] = "Direct Page Link ✅"
-                return meta
-        except Exception:
-            pass
-
-    # 2. Second Website Search
-    if base_url:
-        core_words = get_core_words(clean_title)
-        q_full = urllib.parse.quote(clean_title)
-        q_core = urllib.parse.quote(" ".join(core_words[:3])) if core_words else q_full
-
-        best_url = ""
-        best_score = 0
-        for s_url in [f"{base_url}/?s={q_full}", f"{base_url}/?s={q_core}", f"{base_url}/?search={q_full}"]:
-            try:
-                resp = session.get(s_url, timeout=15)
-                if resp.status_code != 200:
-                    continue
-                soup = BeautifulSoup(resp.text, "html.parser")
-                for a_tag in soup.find_all("a", href=True):
-                    href = urllib.parse.urljoin(base_url, a_tag["href"].strip())
-                    if not href.startswith(base_url) or href.rstrip("/") == base_url:
-                        continue
-                    cand_text = a_tag.get_text(" ", strip=True) + " " + (a_tag.get("title") or "") + " " + href.replace("-", " ")
-                    sc = compute_match_score(clean_title, cand_text, year)
-                    if sc > best_score:
-                        best_score = sc
-                        best_url = href
-                if best_score >= 100:
-                    break
-            except Exception:
-                continue
-
-        if best_url:
-            try:
-                d = parse_single_movie_page(session, best_url)
-                if d.get("found"):
-                    for k in ("site_name", "genre", "duration", "language", "rating"):
-                        if d.get(k):
-                            meta[k] = d[k]
-                    meta["source"] = "2nd Website ✅"
-            except Exception:
-                pass
-
-    # 3. OMDb Backup
-    if OMDB_API_KEY and (meta["source"] == "Default" or meta["duration"] == "2h 15min"):
-        try:
-            q = urllib.parse.quote(clean_title)
-            y_param = f"&y={year}" if year else ""
-            res = requests.get(f"http://www.omdbapi.com/?t={q}{y_param}&apikey={OMDB_API_KEY}", timeout=10)
-            data = res.json()
-            if data.get("Response") == "True" and compute_match_score(clean_title, data.get("Title", ""), "") >= 60:
-                if not meta["site_name"] and data.get("Title"):
-                    meta["site_name"] = f"{data['Title']} ({data.get('Year', year)}) Bollywood Hindi Movie HD ESub"
-                if data.get("imdbRating") not in (None, "N/A"):
-                    meta["rating"] = f"{data['imdbRating']}/10"
-                if data.get("Genre") not in (None, "N/A"):
-                    meta["genre"] = data["Genre"]
-                if data.get("Runtime") not in (None, "N/A"):
-                    meta["duration"] = data["Runtime"]
-                if meta["source"] == "Default":
-                    meta["source"] = "OMDb API ✅"
-        except Exception:
-            pass
-
-    return meta
-
-
-# ================= MULTI-QUALITY PARSER & SAME-POST MERGE =================
-QUALITY_ORDER = {"480p": 1, "720p": 2, "1080p": 3, "2160p": 4, "4K": 5, "HD": 6}
 
 
 def parse_uploaded_file_info(message) -> dict:
@@ -323,12 +308,7 @@ def parse_uploaded_file_info(message) -> dict:
 
     caption_full = message.caption.strip() if message.caption else ""
     url_match = re.search(r"(https?://[^\s]+)", caption_full)
-    direct_url = url_match.group(1).strip() if url_match else ""
-
-    # Agar caption me link nahi hai (kyunki file forward ki gayi hai), to recent group text message me bheja gaya link check karein
-    if not direct_url and PENDING_SCRAPE_LINK["url"] and (time.time() - PENDING_SCRAPE_LINK["ts"]) <= 600:
-        direct_url = PENDING_SCRAPE_LINK["url"]
-        PENDING_SCRAPE_LINK["url"] = ""  # Use hone ke baad clear kar dein
+    inline_url = url_match.group(1).strip() if url_match else ""
 
     caption_no_url = re.sub(r"https?://[^\s]+", "", caption_full).strip()
     caption_line = caption_no_url.splitlines()[0].strip() if caption_no_url else ""
@@ -388,7 +368,7 @@ def parse_uploaded_file_info(message) -> dict:
         "size_str": size_str,
         "sort_rank": sort_rank,
         "file_audio": file_audio,
-        "direct_url": direct_url
+        "inline_url": inline_url
     }
 
 
@@ -411,12 +391,14 @@ def find_existing_channel_movie(info: dict):
     return None
 
 
-def render_clean_post_text(movie_doc: dict) -> tuple:
+def render_poster_post_caption(movie_doc: dict) -> tuple:
     display_title = movie_doc["display_title"]
     rating_str = movie_doc["rating"]
     genre_str = movie_doc["genre"]
     audio_str = movie_doc["audio"]
     duration_str = movie_doc.get("duration", "2h 15min")
+    starcast_str = movie_doc.get("starcast", "")
+    story_str = movie_doc.get("story", "")
     qualities_dict = movie_doc.get("qualities", {})
 
     sorted_items = sorted(qualities_dict.values(), key=lambda x: x.get("rank", 99))
@@ -433,19 +415,31 @@ def render_clean_post_text(movie_doc: dict) -> tuple:
 
     links_block = "\n\n".join(links_lines)
 
+    starcast_block = ""
+    if starcast_str:
+        short_cast = starcast_str[:105].rsplit(",", 1)[0] if len(starcast_str) > 105 else starcast_str
+        starcast_block = f"\n🌟 <b>Starcast:</b> {html_escape(short_cast)}"
+
+    story_block = ""
+    if story_str:
+        safe_story = story_str[:210].rsplit(" ", 1)[0] + "..." if len(story_str) > 210 else story_str
+        story_block = f"\n\n📖 <b>Story:</b> <i>{html_escape(safe_story)}</i>"
+
     guide_url = html_escape(HOW_TO_DOWNLOAD_LINK if HOW_TO_DOWNLOAD_LINK else PUBLIC_CHANNEL_LINK)
     main_ch_url = html_escape(PUBLIC_CHANNEL_LINK)
     backup_ch_url = html_escape(BACKUP_CHANNEL_LINK)
 
-    html_text = (
+    html_caption = (
         f"🔥 <b>NEW EXCLUSIVE RELEASE • HD PRINT</b> 🔥\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
         f"🎬 <b>{html_escape(display_title)}</b>\n"
         f"⭐ <b>IMDb:</b> {html_escape(rating_str)}  |\n"
         f"🎭 <b>Genre:</b> {html_escape(genre_str)}\n"
         f"🔊 <b>Language:</b> {html_escape(audio_str)}  |\n"
-        f"⏱️ <b>Duration:</b> {html_escape(duration_str)}\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"⏱️ <b>Duration:</b> {html_escape(duration_str)}"
+        f"{starcast_block}\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━"
+        f"{story_block}\n\n"
         f"🚀 <b>SELECT QUALITY &amp; DOWNLOAD (FAST SERVER)</b>\n"
         f"👇 <b>Tap on Your Preferred Quality Below</b> 👇\n\n"
         f"{links_block}\n"
@@ -458,14 +452,14 @@ def render_clean_post_text(movie_doc: dict) -> tuple:
         f"<a href=\"{backup_ch_url}\"><b>{BACKUP_CHANNEL_USERNAME}</b></a>"
     )
 
-    plain_search_text = f"{display_title}\n{genre_str}\n{audio_str}"
-    return html_text, plain_search_text
+    plain_search_text = f"{display_title}\n{genre_str}\n{starcast_str}\n{story_str}"
+    return html_caption, plain_search_text
 # ==========================================================================
 
 
 @app.route("/")
 def health_check():
-    return "MarwadGraphics Forward-Ready & Link-Sync Bot is Live!", 200
+    return "MarwadGraphics Single-Link Scraper & Multi-Quality Bot is Live 24x7!", 200
 
 
 def is_user_subscribed(user_id):
@@ -579,7 +573,7 @@ def is_valid_private_upload(m):
     return True
 
 
-# 1A. PRIVATE GROUP me alag se Movie Page Link bhejne par capture karna (Forward files ke liye)
+# 1A. PRIVATE GROUP me Link bhejte hi SIRF USI EK LINK ko scrape karke Poster + All Details ready karna
 @bot.message_handler(
     func=lambda m: is_valid_private_upload(m) and bool(m.text) and "http" in m.text.lower(),
     content_types=["text"]
@@ -589,24 +583,53 @@ def on_private_group_link_message(message):
     if not url_match:
         return
     link = url_match.group(1).strip()
-    PENDING_SCRAPE_LINK["url"] = link
-    PENDING_SCRAPE_LINK["ts"] = time.time()
 
     try:
         bot.delete_message(PRIVATE_GROUP_ID, message.message_id)
     except Exception:
         pass
 
-    bot.send_message(
+    status_msg = bot.send_message(
         ADMIN_ID,
-        f"🔗 **Movie Page Link Saved!**\n`{link}`\n\n"
-        f"👉 _Ab 5 minute ke andar Private Group me file forward kar dein—bot isi link se details nikal kar post kar dega!_",
+        f"⏳ **Scraping Link Details & Poster...**\n`{link}`",
+        parse_mode="Markdown",
+        disable_web_page_preview=True
+    )
+
+    scraped = scrape_only_given_url(link)
+    if not scraped.get("ok"):
+        bot.edit_message_text(
+            chat_id=ADMIN_ID,
+            message_id=status_msg.message_id,
+            text=f"❌ **Link Scrape Failed!**\nURL: `{link}`\nError: `{scraped.get('error')}`",
+            parse_mode="Markdown",
+            disable_web_page_preview=True
+        )
+        return
+
+    PENDING_LINK_DATA["url"] = link
+    PENDING_LINK_DATA["scraped"] = scraped
+    PENDING_LINK_DATA["ts"] = time.time()
+
+    poster_ok = "Yes ✅" if (scraped.get("poster_bytes") or scraped.get("poster_url")) else "No ⚠️"
+    story_ok = "Yes ✅" if scraped.get("description") else "No ⚠️"
+    cast_ok = "Yes ✅" if scraped.get("starcast") else "No ⚠️"
+
+    bot.edit_message_text(
+        chat_id=ADMIN_ID,
+        message_id=status_msg.message_id,
+        text=(
+            f"✅ **Link Scraped & Ready!**\n\n"
+            f"🎬 **Title:** `{scraped.get('site_name') or 'Detected from file'}`\n"
+            f"🖼️ **Poster:** {poster_ok}  |  📖 **Story:** {story_ok}  |  🌟 **Cast:** {cast_ok}\n\n"
+            f"👉 _Ab 10 minute ke andar Private Group me iski files forward kar dein!_"
+        ),
         parse_mode="Markdown",
         disable_web_page_preview=True
     )
 
 
-# 1B. PRIVATE GROUP me Video / Document Forward ya Upload hone par Auto-Post / Merge
+# 1B. PRIVATE GROUP me Files Forward/Upload hone par usi Scraped Poster + Details ke saath Post / Merge karna
 @bot.message_handler(
     func=is_valid_private_upload,
     content_types=["video", "document", "audio", "photo"]
@@ -632,8 +655,8 @@ def on_private_group_upload(message):
         masked_link = mask_url_with_shortener(full_website_link)
 
         info = parse_uploaded_file_info(message)
-        opt_key = f"{re.sub(r'[^a-z0-9]', '', info['option_label'].lower())}_{target_id}"
         base_opt_key = re.sub(r"[^a-z0-9]", "", info["option_label"].lower())
+        opt_key = f"{base_opt_key}_{target_id}"
 
         new_quality_entry = {
             "label": info["option_label"],
@@ -644,37 +667,37 @@ def on_private_group_upload(message):
 
         existing_movie = find_existing_channel_movie(info)
 
-        # CASE A: Same Movie ka post pehle se Public Channel me hai -> Edit karke link jodein
+        # CASE A: Same movie pehle se Public Channel me post hai -> Sirf Edit karke link jodein
         if existing_movie:
             qualities = existing_movie.get("qualities", {})
             slot_to_use = base_opt_key if base_opt_key not in qualities else opt_key
             qualities[slot_to_use] = new_quality_entry
             existing_movie["qualities"] = qualities
 
-            html_text, plain_search_text = render_clean_post_text(existing_movie)
+            html_caption, plain_search_text = render_poster_post_caption(existing_movie)
             pub_msg_id = existing_movie["public_msg_id"]
+            has_photo = existing_movie.get("has_photo", False)
 
             edited_ok = False
             try:
-                bot.edit_message_text(
-                    chat_id=PUBLIC_CHANNEL_ID,
-                    message_id=pub_msg_id,
-                    text=html_text,
-                    parse_mode="HTML",
-                    disable_web_page_preview=True
-                )
-                edited_ok = True
-            except Exception:
-                try:
+                if has_photo:
                     bot.edit_message_caption(
                         chat_id=PUBLIC_CHANNEL_ID,
                         message_id=pub_msg_id,
-                        caption=html_text,
+                        caption=html_caption,
                         parse_mode="HTML"
                     )
-                    edited_ok = True
-                except Exception as edit_err:
-                    bot.send_message(ADMIN_ID, f"⚠️ Post Edit Error (Msg {pub_msg_id}): {edit_err}")
+                else:
+                    bot.edit_message_text(
+                        chat_id=PUBLIC_CHANNEL_ID,
+                        message_id=pub_msg_id,
+                        text=html_caption,
+                        parse_mode="HTML",
+                        disable_web_page_preview=True
+                    )
+                edited_ok = True
+            except Exception as edit_err:
+                bot.send_message(ADMIN_ID, f"⚠️ Post Edit Error: {edit_err}")
 
             if edited_ok:
                 movies_col.update_one(
@@ -703,40 +726,97 @@ def on_private_group_upload(message):
                     f"🔄 **Same Post Updated Successfully!**\n\n"
                     f"🎬 **Movie:** `{existing_movie['display_title']}`\n"
                     f"➕ **Added Quality:** `{info['option_label']} [{info['size_str']}]`\n"
-                    f"📦 **Total Qualities in Same Post:** `{all_q_list}`",
+                    f"📦 **All Qualities in Same Post:** `{all_q_list}`",
                     parse_mode="Markdown",
                     disable_web_page_preview=True
                 )
                 return
 
-        # CASE B: First time movie upload
-        meta = collect_details_only(info["clean_title"], info["year"], direct_url=info["direct_url"])
+        # CASE B: First file upload -> Pending link ka scraped data (ya inline URL) use karein
+        scraped = None
+        if info["inline_url"]:
+            scraped = scrape_only_given_url(info["inline_url"])
+        elif PENDING_LINK_DATA["scraped"] and (time.time() - PENDING_LINK_DATA["ts"]) <= 600:
+            scraped = PENDING_LINK_DATA["scraped"]
+            PENDING_LINK_DATA["scraped"] = None
+            PENDING_LINK_DATA["url"] = ""
 
-        display_title = meta["site_name"] if meta["site_name"] else f"{info['clean_title']} {info['season_tag']} ({info['year']}) Bollywood Hindi Movie HD ESub".replace("  ", " ").strip()
-        audio_str = meta["language"] if meta["language"] else (info["file_audio"] if info["file_audio"] else "Hindi")
+        if scraped and scraped.get("ok"):
+            display_title = scraped.get("site_name") or f"{info['clean_title']} {info['season_tag']} ({info['year']})".replace("  ", " ").strip()
+            rating_str = scraped.get("rating", "8.4/10")
+            genre_str = scraped.get("genre", "Action, Drama, Thriller")
+            duration_str = scraped.get("duration", "2h 15min")
+            audio_str = scraped.get("language") or (info["file_audio"] if info["file_audio"] else "Hindi")
+            starcast_str = scraped.get("starcast", "")
+            story_str = scraped.get("description", "")
+            poster_bytes = scraped.get("poster_bytes")
+            poster_url = scraped.get("poster_url", "")
+            data_source = "Single Link Scrape ✅"
+        else:
+            display_title = f"{info['clean_title']} {info['season_tag']} ({info['year']}) Bollywood Hindi Movie HD ESub".replace("  ", " ").strip()
+            rating_str = "8.4/10"
+            genre_str = "Action, Drama, Thriller"
+            duration_str = "2h 15min"
+            audio_str = info["file_audio"] if info["file_audio"] else "Hindi"
+            starcast_str = ""
+            story_str = ""
+            poster_bytes = None
+            poster_url = ""
+            data_source = "No Link Provided (File Info Only)"
 
         movie_doc = {
             "movie_key": info["movie_key"],
             "season_tag": info["season_tag"],
             "display_title": display_title,
-            "rating": meta["rating"],
-            "genre": meta["genre"],
-            "duration": meta["duration"],
+            "rating": rating_str,
+            "genre": genre_str,
+            "duration": duration_str,
             "audio": audio_str,
+            "starcast": starcast_str,
+            "story": story_str,
             "qualities": {base_opt_key: new_quality_entry},
             "updated_at": time.time()
         }
 
-        html_text, plain_search_text = render_clean_post_text(movie_doc)
+        html_caption, plain_search_text = render_poster_post_caption(movie_doc)
 
-        posted_msg = bot.send_message(
-            chat_id=PUBLIC_CHANNEL_ID,
-            text=html_text,
-            parse_mode="HTML",
-            disable_web_page_preview=True
-        )
+        posted_msg = None
+        poster_attached = False
+
+        if poster_bytes:
+            try:
+                posted_msg = bot.send_photo(
+                    chat_id=PUBLIC_CHANNEL_ID,
+                    photo=poster_bytes,
+                    caption=html_caption,
+                    parse_mode="HTML"
+                )
+                poster_attached = True
+            except Exception:
+                poster_attached = False
+
+        if not posted_msg and poster_url:
+            try:
+                posted_msg = bot.send_photo(
+                    chat_id=PUBLIC_CHANNEL_ID,
+                    photo=poster_url,
+                    caption=html_caption,
+                    parse_mode="HTML"
+                )
+                poster_attached = True
+            except Exception:
+                poster_attached = False
+
+        if not posted_msg:
+            posted_msg = bot.send_message(
+                chat_id=PUBLIC_CHANNEL_ID,
+                text=html_caption,
+                parse_mode="HTML",
+                disable_web_page_preview=True
+            )
 
         movie_doc["public_msg_id"] = posted_msg.message_id
+        movie_doc["has_photo"] = poster_attached
         movies_col.update_one({"movie_key": info["movie_key"]}, {"$set": movie_doc}, upsert=True)
         save_public_post_mongo(posted_msg.message_id, plain_search_text)
 
@@ -754,12 +834,14 @@ def on_private_group_upload(message):
             upsert=True
         )
 
+        poster_status = "Poster Attached ✅" if poster_attached else "Without Poster ⚠️"
         bot.send_message(
             ADMIN_ID,
             f"🚀 **New Movie Post Created!**\n\n"
             f"🎬 **Title:** `{display_title}`\n"
             f"🎞️ **Quality:** `{info['option_label']} [{info['size_str']}]`\n"
-            f"🌐 **Details Source:** `{meta['source']}`",
+            f"🌐 **Source:** `{data_source}`\n"
+            f"🖼️ **Poster:** {poster_status}",
             parse_mode="Markdown",
             disable_web_page_preview=True
         )

@@ -109,7 +109,7 @@ def mask_url_with_shortener(long_url: str) -> str:
     return long_url
 
 
-# ================= EXACT 2ND WEBSITE SCRAPER =================
+# ================= STRICT EXACT-MATCH 2ND WEBSITE SCRAPER =================
 def html_escape(text: str) -> str:
     return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -121,6 +121,40 @@ def format_bytes(size_bytes):
     if mb >= 1024:
         return f"{round(mb / 1024, 2)}GB"
     return f"{round(mb, 1)}MB"
+
+
+STOPWORDS = {"the", "a", "an", "of", "in", "on", "at", "to", "for", "and", "or", "is", "movie", "full", "hd", "hindi", "bollywood", "dubbed", "esub", "esubs"}
+
+
+def get_core_words(title: str) -> list:
+    raw_words = [w.lower() for w in re.findall(r"[a-zA-Z0-9]+", title) if len(w) >= 2]
+    core = [w for w in raw_words if w not in STOPWORDS]
+    return core if core else raw_words
+
+
+def is_title_strict_match(query_title: str, candidate_text: str, year: str = "") -> tuple:
+    """Strictly check karta hai ki candidate link/title wahi exact movie hai ya nahi"""
+    core_words = get_core_words(query_title)
+    if not core_words:
+        return False, 0
+
+    cand_tokens = set(re.findall(r"[a-zA-Z0-9]+", candidate_text.lower()))
+    matched_count = sum(1 for w in core_words if w in cand_tokens)
+    ratio = matched_count / len(core_words)
+
+    # Agar 1 word ka title hai (jaise 'Prahaar' ya 'Mirzapur') to 100% match zaroori hai
+    # Agar multi-word title hai to kam se kam 75% core words match hone chahiye
+    if len(core_words) == 1:
+        if matched_count < 1:
+            return False, 0
+    else:
+        if ratio < 0.75:
+            return False, 0
+
+    score = int(ratio * 100) + (matched_count * 10)
+    if year and year in cand_tokens:
+        score += 25
+    return True, score
 
 
 def get_browser_session(referer: str = ""):
@@ -137,35 +171,40 @@ def get_browser_session(referer: str = ""):
     return session
 
 
-def find_movie_page_on_site(session, base_url: str, clean_title: str, year: str) -> str:
-    words = [w.lower() for w in re.findall(r"[a-zA-Z0-9]+", clean_title) if len(w) >= 2]
-    if not words:
+def find_exact_movie_url(session, base_url: str, clean_title: str, year: str) -> str:
+    """Sirf exact movie page ka URL dhoondhta hai—kabhi random homepage post nahi uthayega"""
+    core_words = get_core_words(clean_title)
+    if not core_words:
         return ""
 
     q_full = urllib.parse.quote(clean_title)
-    q_short = urllib.parse.quote(" ".join(words[:2])) if len(words) >= 2 else q_full
+    q_core = urllib.parse.quote(" ".join(core_words[:4]))
 
-    candidate_urls = [
+    search_urls = [
         f"{base_url}/?s={q_full}",
+        f"{base_url}/?s={q_core}",
         f"{base_url}/?search={q_full}",
         f"{base_url}/?q={q_full}",
         f"{base_url}/search?q={q_full}",
-        f"{base_url}/search/{q_full}",
-        f"{base_url}/?s={q_short}",
-        f"{base_url}/",
     ]
 
     best_url = ""
     best_score = 0
 
-    for url in candidate_urls:
+    for s_url in search_urls:
         try:
-            resp = session.get(url, timeout=18)
+            resp = session.get(s_url, timeout=18)
             if resp.status_code != 200:
                 continue
             soup = BeautifulSoup(resp.text, "html.parser")
 
-            for a_tag in soup.find_all("a", href=True):
+            # Sidebar/footer/nav hata dein taaki "Trending/Latest" widgets se galat movie na pakde
+            for side in soup(["nav", "footer", "aside", "header"]):
+                side.decompose()
+
+            main_area = soup.find(["main", "section"]) or soup
+
+            for a_tag in main_area.find_all("a", href=True):
                 href = urllib.parse.urljoin(base_url, a_tag["href"].strip())
                 if not href.startswith(base_url):
                     continue
@@ -175,39 +214,34 @@ def find_movie_page_on_site(session, base_url: str, clean_title: str, year: str)
                 if href.rstrip("/") == base_url:
                     continue
 
-                text_blob = (
+                cand_text = (
                     a_tag.get_text(" ", strip=True) + " " +
                     (a_tag.get("title") or "") + " " +
                     low_href.replace("-", " ").replace("_", " ").replace("/", " ")
-                ).lower()
+                )
 
-                matched = sum(1 for w in words if w in text_blob)
-                if matched == 0:
-                    continue
-
-                score = matched * 15
-                if year and year in text_blob:
-                    score += 8
-                if any(k in low_href for k in ["movie", "detail", "watch", "view", "post", "-"]):
-                    score += 4
-
-                if matched >= max(1, len(words) // 2) and score > best_score:
+                ok, score = is_title_strict_match(clean_title, cand_text, year)
+                if ok and score > best_score:
                     best_score = score
                     best_url = href
 
-            if best_score >= (len(words) * 15):
+            if best_score >= 120:
                 break
             time.sleep(1.5)
         except Exception:
             continue
 
+    # Direct slug check (e.g. domain.com/prahaar-the-untold-story-of-ujjwal-nikam-2026/)
     if not best_url:
         slug = re.sub(r"[^a-z0-9]+", "-", clean_title.lower()).strip("-")
-        for path in [f"/{slug}-{year}/", f"/{slug}/", f"/movie/{slug}/", f"/movies/{slug}/"]:
+        for path in [f"/{slug}-{year}/", f"/{slug}/", f"/movie/{slug}-{year}/", f"/movie/{slug}/"]:
             try:
-                r = session.get(base_url + path, timeout=12)
-                if r.status_code == 200 and words[0] in r.text.lower():
-                    return base_url + path
+                test_u = base_url + path
+                r = session.get(test_u, timeout=12)
+                if r.status_code == 200:
+                    ok, _ = is_title_strict_match(clean_title, r.text[:4000], year)
+                    if ok:
+                        return test_u
             except Exception:
                 pass
 
@@ -250,7 +284,7 @@ def scrape_exact_website_details(clean_title: str, year: str) -> dict:
     session = get_browser_session(referer=base_url)
 
     try:
-        movie_url = find_movie_page_on_site(session, base_url, clean_title, year)
+        movie_url = find_exact_movie_url(session, base_url, clean_title, year)
         if not movie_url:
             return {}
 
@@ -262,6 +296,26 @@ def scrape_exact_website_details(clean_title: str, year: str) -> dict:
         soup = BeautifulSoup(res.text, "html.parser")
         domain_host = urllib.parse.urlparse(base_url).netloc
 
+        # Verify page title/H1 actually matches our requested movie
+        h1_tag = soup.find("h1")
+        page_h1 = h1_tag.get_text(" ", strip=True) if h1_tag else ""
+        page_title_tag = soup.title.string if (soup.title and soup.title.string) else ""
+        title_ok, _ = is_title_strict_match(clean_title, f"{page_h1} {page_title_tag}", year)
+        if not title_ok:
+            return {}
+
+        # Sidebar/footer/related posts hata dein taaki kisi doosri movie ka poster/text na uthe
+        for junk in soup(["script", "style", "nav", "footer", "aside", "form"]):
+            junk.decompose()
+
+        content_box = (
+            soup.find("div", class_=re.compile(r"(entry-content|post-content|movie-detail|single-content|article-content)", re.I))
+            or soup.find("article")
+            or soup.find("main")
+            or soup
+        )
+
+        # 1. Poster sirf content_box ya og:image se uthayein
         poster_url = ""
         for prop in [("property", "og:image"), ("name", "twitter:image")]:
             meta_img = soup.find("meta", attrs={prop[0]: prop[1]})
@@ -272,7 +326,7 @@ def scrape_exact_website_details(clean_title: str, year: str) -> dict:
                     break
 
         if not poster_url:
-            for img in soup.find_all("img"):
+            for img in content_box.find_all("img"):
                 for attr in ("data-src", "data-lazy-src", "data-original", "src"):
                     val = img.get(attr)
                     if not val or val.startswith("data:image"):
@@ -296,12 +350,9 @@ def scrape_exact_website_details(clean_title: str, year: str) -> dict:
             except Exception:
                 poster_bytes = None
 
-        for junk in soup(["script", "style", "nav", "footer", "form"]):
-            junk.decompose()
+        raw_lines = [ln.strip() for ln in content_box.get_text("\n").splitlines() if ln.strip()]
 
-        raw_lines = [ln.strip() for ln in soup.get_text("\n").splitlines() if ln.strip()]
-
-        site_name = extract_field_by_label(raw_lines, r"NAME|MOVIE\s*NAME|TITLE", multiline=False)
+        site_name = extract_field_by_label(raw_lines, r"NAME|MOVIE\s*NAME|TITLE", multiline=False) or page_h1
         genre = extract_field_by_label(raw_lines, r"GENRE|GENRES|CATEGORY", multiline=False)
         duration = extract_field_by_label(raw_lines, r"DURATION|RUNTIME|TIME", multiline=False)
         rel_year = extract_field_by_label(raw_lines, r"RELEASE\s*YEAR|YEAR", multiline=False)
@@ -327,7 +378,7 @@ def scrape_exact_website_details(clean_title: str, year: str) -> dict:
             "rating": rating,
             "poster_url": poster_url,
             "poster_bytes": poster_bytes,
-            "found": bool(site_name or genre or description or poster_bytes or poster_url)
+            "found": True
         }
     except Exception:
         return {}
@@ -344,16 +395,18 @@ def collect_first_time_metadata(clean_title: str, year: str) -> dict:
         "description": "",
         "poster_url": "",
         "poster_bytes": None,
-        "source": "Default"
+        "source": "Fallback Default"
     }
 
+    # Layer 1: Exact match scrape from 2nd website
     scraped = scrape_exact_website_details(clean_title, year)
     if scraped and scraped.get("found"):
         for k in ("site_name", "genre", "duration", "language", "starcast", "description", "rating", "poster_url", "poster_bytes"):
             if scraped.get(k):
                 meta[k] = scraped[k]
-        meta["source"] = "2nd Website Exact Scrape ✅"
+        meta["source"] = "2nd Website Exact Match ✅"
 
+    # Layer 2: OMDb API (strict title check ke saath)
     if OMDB_API_KEY and (not meta["poster_url"] or not meta["description"] or not meta["starcast"]):
         try:
             q = urllib.parse.quote(clean_title)
@@ -361,20 +414,25 @@ def collect_first_time_metadata(clean_title: str, year: str) -> dict:
             res = requests.get(f"http://www.omdbapi.com/?t={q}{y_param}&plot=short&apikey={OMDB_API_KEY}", timeout=12)
             data = res.json()
             if data.get("Response") == "True":
-                if meta["rating"] == "8.4/10" and data.get("imdbRating") not in (None, "N/A"):
-                    meta["rating"] = f"{data['imdbRating']}/10"
-                if meta["genre"] == "Action, Drama, Thriller" and data.get("Genre") not in (None, "N/A"):
-                    meta["genre"] = data["Genre"]
-                if not meta["duration"] and data.get("Runtime") not in (None, "N/A"):
-                    meta["duration"] = data["Runtime"]
-                if not meta["starcast"] and data.get("Actors") not in (None, "N/A"):
-                    meta["starcast"] = data["Actors"]
-                if not meta["description"] and data.get("Plot") not in (None, "N/A"):
-                    meta["description"] = data["Plot"]
-                if not meta["poster_url"] and data.get("Poster") not in (None, "N/A"):
-                    meta["poster_url"] = data["Poster"].replace("SX300", "SX800")
-                if meta["source"] == "Default":
-                    meta["source"] = "OMDb Backup ✅"
+                omdb_title = data.get("Title", "")
+                ok, _ = is_title_strict_match(clean_title, omdb_title, "")
+                if ok:
+                    if not meta["site_name"] and omdb_title:
+                        meta["site_name"] = f"{omdb_title} ({data.get('Year', year)})"
+                    if meta["rating"] == "8.4/10" and data.get("imdbRating") not in (None, "N/A"):
+                        meta["rating"] = f"{data['imdbRating']}/10"
+                    if meta["genre"] == "Action, Drama, Thriller" and data.get("Genre") not in (None, "N/A"):
+                        meta["genre"] = data["Genre"]
+                    if not meta["duration"] and data.get("Runtime") not in (None, "N/A"):
+                        meta["duration"] = data["Runtime"]
+                    if not meta["starcast"] and data.get("Actors") not in (None, "N/A"):
+                        meta["starcast"] = data["Actors"]
+                    if not meta["description"] and data.get("Plot") not in (None, "N/A"):
+                        meta["description"] = data["Plot"]
+                    if not meta["poster_url"] and data.get("Poster") not in (None, "N/A"):
+                        meta["poster_url"] = data["Poster"].replace("SX300", "SX800")
+                    if meta["source"] == "Fallback Default":
+                        meta["source"] = "OMDb Exact Match ✅"
         except Exception:
             pass
 
@@ -389,7 +447,7 @@ def collect_first_time_metadata(clean_title: str, year: str) -> dict:
     return meta
 
 
-# ================= MULTI-QUALITY PARSER & SINGLE POST BUILDER =================
+# ================= MULTI-QUALITY PARSER & EXACT POST LAYOUT =================
 QUALITY_ORDER = {"480p": 1, "720p": 2, "1080p": 3, "2160p": 4, "4K": 5, "HD": 6}
 
 
@@ -471,7 +529,7 @@ def render_multi_quality_caption(movie_doc: dict) -> tuple:
     rating_str = movie_doc["rating"]
     genre_str = movie_doc["genre"]
     audio_str = movie_doc["audio"]
-    duration_str = movie_doc.get("duration", "")
+    duration_str = movie_doc.get("duration", "") or "2h 15min"
     starcast_str = movie_doc.get("starcast", "")
     story_str = movie_doc["story"]
     qualities_dict = movie_doc.get("qualities", {})
@@ -483,21 +541,18 @@ def render_multi_quality_caption(movie_doc: dict) -> tuple:
         lbl = html_escape(item["label"])
         sz = html_escape(item["size"])
         lnk = html_escape(item["link"])
-        links_lines.append(f"🔹 <b>{lbl} [{sz}]</b> 👉 <a href=\"{lnk}\"><b>Download {lbl}</b></a>")
+        links_lines.append(
+            f"🔹 <b>{lbl} [{sz}]</b>\n"
+            f"  👉 <a href=\"{lnk}\"><b>Download Now</b></a>"
+        )
 
-    links_block = "\n".join(links_lines)
+    links_block = "\n\n".join(links_lines)
 
-    meta_lines = [
-        f"⭐ <b>IMDb:</b> {html_escape(rating_str)}  |  🎭 <b>Genre:</b> {html_escape(genre_str)}",
-        f"🔊 <b>Language:</b> {html_escape(audio_str)}" + (f"  |  ⏱️ <b>Duration:</b> {html_escape(duration_str)}" if duration_str else "")
-    ]
+    starcast_block = ""
     if starcast_str:
-        short_cast = starcast_str[:95].rsplit(",", 1)[0] if len(starcast_str) > 95 else starcast_str
-        meta_lines.append(f"🌟 <b>Starcast:</b> {html_escape(short_cast)}")
+        short_cast = starcast_str[:110].rsplit(",", 1)[0] if len(starcast_str) > 110 else starcast_str
+        starcast_block = f"\n\n🌟 <b>Starcast:</b> {html_escape(short_cast)}"
 
-    meta_block = "\n".join(meta_lines)
-
-    # Caption total length 1024 chars ke andar rakhne ke liye story safe trim
     safe_story = story_str
     if len(safe_story) > 210:
         safe_story = safe_story[:207].rsplit(" ", 1)[0] + "..."
@@ -510,16 +565,23 @@ def render_multi_quality_caption(movie_doc: dict) -> tuple:
         f"🔥 <b>NEW EXCLUSIVE RELEASE • HD PRINT</b> 🔥\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
         f"🎬 <b>{html_escape(display_title)}</b>\n"
-        f"{meta_block}\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"⭐ <b>IMDb:</b> {html_escape(rating_str)}  |\n"
+        f"🎭 <b>Genre:</b> {html_escape(genre_str)}\n"
+        f"🔊 <b>Language:</b> {html_escape(audio_str)}  |\n"
+        f"⏱️ <b>Duration:</b> {html_escape(duration_str)}"
+        f"{starcast_block}\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"📖 <b>Story:</b> <i>{html_escape(safe_story)}</i>\n\n"
         f"🚀 <b>SELECT QUALITY &amp; DOWNLOAD (FAST SERVER)</b>\n"
         f"👇 <b>Tap on Your Preferred Quality Below</b> 👇\n\n"
         f"{links_block}\n\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🎥 <b>How to Download (वीडियो देखें):</b> 👉 <a href=\"{guide_url}\"><b>Watch Tutorial Video</b></a>\n"
-        f"📢 <b>Main Channel:</b> <a href=\"{main_ch_url}\"><b>{PUBLIC_CHANNEL_USERNAME}</b></a>\n"
-        f"🛡️ <b>Backup Channel:</b> <a href=\"{backup_ch_url}\"><b>{BACKUP_CHANNEL_USERNAME}</b></a>"
+        f"🎥 <b>How to Download (वीडियो देखें):</b>\n"
+        f"👇 <a href=\"{guide_url}\"><b>Click here for Watch Tutorial Video</b></a>\n\n"
+        f"📢 <b>Main Channel:</b>👇\n"
+        f"<a href=\"{main_ch_url}\"><b>{PUBLIC_CHANNEL_USERNAME}</b></a>\n\n"
+        f"🛡️ <b>Backup Channel:</b>👇\n"
+        f"<a href=\"{backup_ch_url}\"><b>{BACKUP_CHANNEL_USERNAME}</b></a>"
     )
 
     plain_search_text = f"{display_title}\n{genre_str}\n{starcast_str}\n{story_str}"
@@ -529,7 +591,7 @@ def render_multi_quality_caption(movie_doc: dict) -> tuple:
 
 @app.route("/")
 def health_check():
-    return "MarwadGraphics One-Time Deep Scraper & Multi-Quality Bot is Live 24x7!", 200
+    return "MarwadGraphics Strict Exact-Match Scraper Bot is Live 24x7!", 200
 
 
 def is_user_subscribed(user_id):
@@ -681,7 +743,7 @@ def on_private_group_upload(message):
 
         existing_movie = movies_col.find_one({"movie_key": movie_key})
 
-        # FAST PATH (NO SCRAPING)
+        # FAST PATH (NO RE-SCRAPING)
         if existing_movie and existing_movie.get("public_msg_id"):
             qualities = existing_movie.get("qualities", {})
             qualities[opt_key] = new_quality_entry
@@ -748,8 +810,8 @@ def on_private_group_upload(message):
         # FIRST UPLOAD PATH
         meta = collect_first_time_metadata(info["clean_title"], info["year"])
 
-        display_title = meta["site_name"] if meta["site_name"] else f"{info['clean_title']} {info['season_tag']} ({info['year']})".replace("  ", " ").strip()
-        audio_str = meta["language"] if meta["language"] else (info["file_audio"] if info["file_audio"] else "Hindi (Original) + ESub")
+        display_title = meta["site_name"] if meta["site_name"] else f"{info['clean_title']} {info['season_tag']} ({info['year']}) Bollywood Hindi Movie HD ESub".replace("  ", " ").strip()
+        audio_str = meta["language"] if meta["language"] else (info["file_audio"] if info["file_audio"] else "Hindi")
         story_str = (
             meta["description"]
             if meta.get("description")
@@ -825,15 +887,15 @@ def on_private_group_upload(message):
             upsert=True
         )
 
-        poster_status = "HD Poster Attached ✅" if poster_attached else "Without Poster ⚠️"
+        poster_status = "Exact HD Poster Attached ✅" if poster_attached else "Without Poster ⚠️"
         bot.send_message(
             ADMIN_ID,
             f"🚀 **First Quality Scraped & Posted!**\n\n"
-            f"🎬 **Title:** `{display_title}`\n"
+            f"🎬 **Detected Title:** `{info['clean_title']} ({info['year']})`\n"
+            f"📌 **Posted Title:** `{display_title}`\n"
             f"🎞️ **Quality:** `{info['option_label']} ({info['size_str']})`\n"
             f"🌐 **Data Source:** {meta['source']}\n"
-            f"🖼️ **Poster:** {poster_status}\n"
-            f"⚡ _Ab iski baaki qualities dalne par bot website scrape nahi karega—seedha 2 second me isi post me link jodega!_",
+            f"🖼️ **Poster:** {poster_status}",
             parse_mode="Markdown",
             disable_web_page_preview=True
         )

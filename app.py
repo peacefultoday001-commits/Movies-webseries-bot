@@ -18,7 +18,6 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 MONGO_URI = os.environ.get("MONGO_URI", "").strip()
 HOW_TO_DOWNLOAD_LINK = os.environ.get("HOW_TO_DOWNLOAD_LINK", "https://t.me/NewHindiMovies_WebSeries26").strip()
 
-# Comma-separated active websites for dynamic real-time traffic rotation
 TRAFFIC_WEBSITES_RAW = os.environ.get("TRAFFIC_WEBSITES", "https://govtyojnamitar.blogspot.com/").strip()
 TRAFFIC_WEBSITES = [u.strip().rstrip("/") + "/" for u in TRAFFIC_WEBSITES_RAW.split(",") if u.strip()]
 
@@ -50,20 +49,19 @@ try:
 except Exception:
     SELF_BOT_ID = int(BOT_TOKEN.split(":")[0]) if ":" in BOT_TOKEN else 0
 
-# MongoDB Connection (Minimal Footprint Schema)
 mongo_client = MongoClient(MONGO_URI)
 db = mongo_client["marwad_cinema_db"]
-catalog_col = db["master_catalog"]   # Movies & APKs dono ka lightweight metadata + file_ids
+catalog_col = db["master_catalog"]
 delete_col = db["pending_deletes"]
 
 catalog_col.create_index("item_key", unique=True)
 catalog_col.create_index("pub_msg_id")
 
 PENDING_MOVIE_SCRAPE = {"url": "", "scraped": None, "ts": 0.0}
-PENDING_APK_POSTER = {"url": "", "bytes": None, "ts": 0.0}
+PENDING_APK_POSTER = {"url": "", "bytes": None, "tg_file_id": "", "ts": 0.0}
 
 
-# ================= DYNAMIC LINK & TOKEN GENERATOR (NO DB URL LOCK-IN) =================
+# ================= DYNAMIC LINK & TOKEN GENERATOR =================
 def encode_file_token(msg_id: int) -> str:
     raw = f"{SECRET_SALT}:{msg_id}:{random.randint(100, 999)}".encode("utf-8")
     key = SECRET_SALT.encode("utf-8")
@@ -117,7 +115,6 @@ def mask_url_with_shortener(long_url: str) -> str:
 
 
 def build_dynamic_download_link(private_msg_id: int, use_shortener: bool = True) -> str:
-    """Har baar active TRAFFIC_WEBSITES me se randomly website pick karke fresh link banata hai"""
     chosen_site = random.choice(TRAFFIC_WEBSITES) if TRAFFIC_WEBSITES else "https://govtyojnamitar.blogspot.com/"
     token = encode_file_token(private_msg_id)
     full_url = f"{chosen_site}?v={token}"
@@ -126,7 +123,7 @@ def build_dynamic_download_link(private_msg_id: int, use_shortener: bool = True)
     return full_url
 
 
-# ================= HELPER FUNCTIONS =================
+# ================= HELPER FUNCTIONS & GOOGLE IMAGE UNWRAPPER =================
 def html_escape(text: str) -> str:
     return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -152,13 +149,49 @@ def get_browser_session(referer: str = ""):
     return session
 
 
-def is_image_url(url: str) -> bool:
-    low = url.lower().split("?")[0]
-    if any(low.endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".webp", ".gif")):
-        return True
-    if any(host in url.lower() for host in ("encrypted-tbn", "googleusercontent.com", "i.ibb.co", "postimg.cc", "telegra.ph", "imgur.com", "media-amazon.com")):
-        return True
-    return False
+def extract_real_image_url(raw_url: str) -> tuple:
+    """
+    Google Images ke lamba link (google.com/imgres?imgurl=... ya images.app.goo.gl)
+    se asli direct image URL nikalta hai. Returns (real_url, is_google_or_image_link)
+    """
+    parsed = urllib.parse.urlparse(raw_url)
+    host = parsed.netloc.lower()
+    qs = urllib.parse.parse_qs(parsed.query)
+
+    # 1. Google /imgres?imgurl=... link unwrap
+    if "google." in host and "imgurl" in qs:
+        real_img = urllib.parse.unquote(qs["imgurl"][0])
+        return real_img, True
+
+    # 2. Short Google image link (images.app.goo.gl / share.google)
+    if "goo.gl" in host or "share.google" in host or "gstatic.com" in host or "googleusercontent.com" in host:
+        try:
+            session = get_browser_session()
+            r = session.get(raw_url, allow_redirects=True, timeout=12)
+            final_u = r.url
+            f_parsed = urllib.parse.urlparse(final_u)
+            f_qs = urllib.parse.parse_qs(f_parsed.query)
+            if "imgurl" in f_qs:
+                return urllib.parse.unquote(f_qs["imgurl"][0]), True
+            if "image" in r.headers.get("Content-Type", "").lower():
+                return final_u, True
+            # HTML me og:image check karein
+            soup = BeautifulSoup(r.text, "html.parser")
+            og = soup.find("meta", property="og:image")
+            if og and og.get("content"):
+                return og["content"].strip(), True
+        except Exception:
+            pass
+        return raw_url, True
+
+    # 3. Direct image extension or known image hosts
+    low_path = parsed.path.lower()
+    if any(low_path.endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".webp", ".gif")):
+        return raw_url, True
+    if any(h in host for h in ("i.ibb.co", "postimg.cc", "telegra.ph", "imgur.com", "media-amazon.com", "play-lh.googleusercontent.com")):
+        return raw_url, True
+
+    return raw_url, False
 
 
 def download_image_bytes(img_url: str):
@@ -166,7 +199,7 @@ def download_image_bytes(img_url: str):
         session = get_browser_session(referer=img_url)
         r = session.get(img_url, timeout=15)
         ctype = r.headers.get("Content-Type", "").lower()
-        if r.status_code == 200 and len(r.content) > 2000 and ("image" in ctype or is_image_url(img_url)):
+        if r.status_code == 200 and len(r.content) > 1500 and ("image" in ctype or not r.text.strip().startswith("<!DOCTYPE")):
             return r.content
     except Exception:
         pass
@@ -501,7 +534,6 @@ def render_movie_caption(movie_doc: dict, use_shortener: bool = True) -> str:
     for item in sorted_items:
         lbl = html_escape(item["label"])
         sz = html_escape(item["size"])
-        # DB me sirf file_id save hai -> link har baar dynamically active websites se banega!
         fresh_link = build_dynamic_download_link(item["file_id"], use_shortener=use_shortener)
         links_lines.append(
             f"🔹 <b>{lbl} [{sz}]</b>\n"
@@ -648,7 +680,7 @@ def is_valid_private_upload(m):
     return True
 
 
-# 1A. PRIVATE GROUP URL HANDLER (Image URL for APK OR Movie Page URL for Movie)
+# 1A. PRIVATE GROUP URL HANDLER (Google Image URL / Direct Image URL vs Movie Page URL)
 @bot.message_handler(
     func=lambda m: is_valid_private_upload(m) and bool(m.text) and "http" in m.text.lower(),
     content_types=["text"]
@@ -657,22 +689,25 @@ def on_private_group_link_message(message):
     url_match = re.search(r"(https?://[^\s]+)", message.text.strip())
     if not url_match:
         return
-    link = url_match.group(1).strip()
+    raw_link = url_match.group(1).strip()
 
     try:
         bot.delete_message(PRIVATE_GROUP_ID, message.message_id)
     except Exception:
         pass
 
-    img_bytes = download_image_bytes(link)
-    if img_bytes or is_image_url(link):
-        PENDING_APK_POSTER["url"] = link
+    real_url, is_img = extract_real_image_url(raw_link)
+    img_bytes = download_image_bytes(real_url)
+
+    if is_img or img_bytes:
+        PENDING_APK_POSTER["url"] = real_url
         PENDING_APK_POSTER["bytes"] = img_bytes
+        PENDING_APK_POSTER["tg_file_id"] = ""
         PENDING_APK_POSTER["ts"] = time.time()
         bot.send_message(
             ADMIN_ID,
             f"🖼️ **APK Poster Image Saved!**\n"
-            f"Status: `{'Downloaded HD Image ✅' if img_bytes else 'Direct URL Ready ✅'}`\n\n"
+            f"Status: `{'Downloaded HD Image ✅' if img_bytes else 'Direct Image URL Ready ✅'}`\n\n"
             f"👉 _Ab 10 minute ke andar Private Group me caption ke saath .apk file bhejein!_",
             parse_mode="Markdown"
         )
@@ -680,23 +715,23 @@ def on_private_group_link_message(message):
 
     status_msg = bot.send_message(
         ADMIN_ID,
-        f"⏳ **Scraping Movie Page Details & Poster...**\n`{link}`",
+        f"⏳ **Scraping Movie Page Details & Poster...**\n`{raw_link}`",
         parse_mode="Markdown",
         disable_web_page_preview=True
     )
 
-    scraped = scrape_only_given_url(link)
+    scraped = scrape_only_given_url(raw_link)
     if not scraped.get("ok"):
         bot.edit_message_text(
             chat_id=ADMIN_ID,
             message_id=status_msg.message_id,
-            text=f"❌ **Link Scrape Failed!**\nURL: `{link}`\nError: `{scraped.get('error')}`",
+            text=f"❌ **Link Scrape Failed!**\nURL: `{raw_link}`\nError: `{scraped.get('error')}`",
             parse_mode="Markdown",
             disable_web_page_preview=True
         )
         return
 
-    PENDING_MOVIE_SCRAPE["url"] = link
+    PENDING_MOVIE_SCRAPE["url"] = raw_link
     PENDING_MOVIE_SCRAPE["scraped"] = scraped
     PENDING_MOVIE_SCRAPE["ts"] = time.time()
 
@@ -717,10 +752,38 @@ def on_private_group_link_message(message):
     )
 
 
-# 1B. PRIVATE GROUP UPLOAD HANDLER (Saves ONLY file_id in MongoDB -> Dynamic Website Routing)
+# 1B. PRIVATE GROUP PHOTO HANDLER (Agar aap seedha photo bhejein APK poster ke liye)
 @bot.message_handler(
     func=is_valid_private_upload,
-    content_types=["video", "document", "audio", "photo"]
+    content_types=["photo"]
+)
+def on_private_group_photo_poster(message):
+    try:
+        photo_fid = message.photo[-1].file_id
+        PENDING_APK_POSTER["tg_file_id"] = photo_fid
+        PENDING_APK_POSTER["url"] = ""
+        PENDING_APK_POSTER["bytes"] = None
+        PENDING_APK_POSTER["ts"] = time.time()
+
+        try:
+            bot.delete_message(PRIVATE_GROUP_ID, message.message_id)
+        except Exception:
+            pass
+
+        bot.send_message(
+            ADMIN_ID,
+            "🖼️ **APK Poster Photo Saved!**\n"
+            "👉 _Ab 10 minute ke andar Private Group me caption ke saath .apk file bhejein!_",
+            parse_mode="Markdown"
+        )
+    except Exception:
+        pass
+
+
+# 1C. PRIVATE GROUP UPLOAD HANDLER (APK & Movies)
+@bot.message_handler(
+    func=is_valid_private_upload,
+    content_types=["video", "document", "audio"]
 )
 def on_private_group_upload(message):
     try:
@@ -770,7 +833,7 @@ def on_private_group_upload(message):
                 "title": first_line_title,
                 "body": cleaned_body,
                 "size": size_str,
-                "file_id": target_id,  # Sirf file_id save hoga, link nahi!
+                "file_id": target_id,
                 "search_text": cleaned_body.lower(),
                 "updated_at": time.time()
             }
@@ -779,16 +842,30 @@ def on_private_group_upload(message):
 
             poster_bytes = None
             poster_url = ""
-            if (time.time() - PENDING_APK_POSTER["ts"]) <= 600 and (PENDING_APK_POSTER["bytes"] or PENDING_APK_POSTER["url"]):
+            poster_tg_id = ""
+            if (time.time() - PENDING_APK_POSTER["ts"]) <= 600:
                 poster_bytes = PENDING_APK_POSTER["bytes"]
                 poster_url = PENDING_APK_POSTER["url"]
+                poster_tg_id = PENDING_APK_POSTER["tg_file_id"]
                 PENDING_APK_POSTER["bytes"] = None
                 PENDING_APK_POSTER["url"] = ""
+                PENDING_APK_POSTER["tg_file_id"] = ""
 
             posted_msg = None
             saved_tg_photo_id = ""
 
-            if poster_bytes:
+            if poster_tg_id:
+                try:
+                    posted_msg = bot.send_photo(
+                        chat_id=APK_PUBLIC_CHANNEL_ID,
+                        photo=poster_tg_id,
+                        caption=apk_post_caption,
+                        parse_mode="HTML"
+                    )
+                except Exception:
+                    posted_msg = None
+
+            if not posted_msg and poster_bytes:
                 try:
                     posted_msg = bot.send_photo(
                         chat_id=APK_PUBLIC_CHANNEL_ID,
@@ -817,8 +894,8 @@ def on_private_group_upload(message):
                     parse_mode="HTML",
                     disable_web_page_preview=True
                 )
-            elif posted_msg.photo:
-                # Telegram ka permanent photo file_id save karein taaki channel ban hone par /restore se wapas poster lag sake!
+
+            if posted_msg and posted_msg.photo:
                 saved_tg_photo_id = posted_msg.photo[-1].file_id
 
             apk_doc["pub_msg_id"] = posted_msg.message_id
@@ -829,8 +906,8 @@ def on_private_group_upload(message):
                 ADMIN_ID,
                 f"📱 **Premium APK Auto-Posted!**\n\n"
                 f"📦 **App:** `{first_line_title}`\n"
-                f"🆔 **Saved File ID:** `{target_id}` *(Dynamic Website Routing Active)*\n"
-                f"🖼️ **Poster Backup:** `{'Saved ✅' if saved_tg_photo_id else 'None'}`",
+                f"🆔 **Saved File ID:** `{target_id}`\n"
+                f"🖼️ **Poster:** `{'Attached ✅' if saved_tg_photo_id else 'Text Only'}`",
                 parse_mode="Markdown"
             )
             return
@@ -840,7 +917,6 @@ def on_private_group_upload(message):
         base_opt_key = re.sub(r"[^a-z0-9]", "", info["option_label"].lower())
         opt_key = f"{base_opt_key}_{target_id}"
 
-        # Sirf file_id, label, size aur rank save hoga — koi URL nahi!
         new_quality_entry = {
             "label": info["option_label"],
             "size": info["size_str"],
@@ -898,7 +974,6 @@ def on_private_group_upload(message):
                 )
                 return
 
-        # First file upload for Movie
         scraped = None
         if info["inline_url"]:
             scraped = scrape_only_given_url(info["inline_url"])
@@ -980,7 +1055,8 @@ def on_private_group_upload(message):
                 parse_mode="HTML",
                 disable_web_page_preview=True
             )
-        elif posted_msg.photo:
+
+        if posted_msg and posted_msg.photo:
             saved_tg_photo_id = posted_msg.photo[-1].file_id
 
         movie_doc["pub_msg_id"] = posted_msg.message_id
@@ -1006,7 +1082,6 @@ def on_private_group_upload(message):
 # ================= DISASTER RECOVERY COMMAND: /restore =================
 @bot.message_handler(commands=["restore"])
 def on_restore_channel(message):
-    """Agar kabhi Public Channel ban ho jaye to naye channel me saare posts + posters auto-repost karta hai"""
     if message.from_user.id != ADMIN_ID:
         return
 
@@ -1035,7 +1110,7 @@ def on_restore_channel(message):
         bot.reply_to(message, "⚠️ Database me restore karne ke liye koi post nahi mili.")
         return
 
-    status = bot.reply_to(message, f"🔄 **Restoring {len(items)} posts...** Kripya intezar karein (har post me 3 sec gap rahega taaki flood limit na lage).")
+    status = bot.reply_to(message, f"🔄 **Restoring {len(items)} posts...** Kripya intezar karein.")
 
     success_count = 0
     for doc in items:
@@ -1118,7 +1193,6 @@ def on_verify_click(call):
 
 
 def send_catalog_item_to_user(chat_id: int, doc: dict):
-    """User search karne par fresh random website links ke saath post bhejta hai"""
     if doc.get("type") == "apk":
         caption_html = render_apk_caption(doc, use_shortener=True)
     else:

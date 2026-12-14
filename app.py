@@ -18,17 +18,26 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 MONGO_URI = os.environ.get("MONGO_URI", "").strip()
 HOW_TO_DOWNLOAD_LINK = os.environ.get("HOW_TO_DOWNLOAD_LINK", "https://t.me/NewHindiMovies_WebSeries26").strip()
 
+# Comma-separated active websites for dynamic real-time traffic rotation
+TRAFFIC_WEBSITES_RAW = os.environ.get("TRAFFIC_WEBSITES", "https://govtyojnamitar.blogspot.com/").strip()
+TRAFFIC_WEBSITES = [u.strip().rstrip("/") + "/" for u in TRAFFIC_WEBSITES_RAW.split(",") if u.strip()]
+
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "9285692184"))
 PRIVATE_GROUP_ID = int(os.environ.get("PRIVATE_GROUP_ID", "-1005669047831"))
-BACKUP_CHANNEL_ID = int(os.environ.get("BACKUP_CHANNEL_ID", "-1005603158620"))
-PUBLIC_CHANNEL_ID = int(os.environ.get("PUBLIC_CHANNEL_ID", "-1005716205706"))
 
+# Channel 1: Movies & Web Series
+PUBLIC_CHANNEL_ID = int(os.environ.get("PUBLIC_CHANNEL_ID", "-1005716205706"))
+BACKUP_CHANNEL_ID = int(os.environ.get("BACKUP_CHANNEL_ID", "-1005603158620"))
 PUBLIC_CHANNEL_LINK = os.environ.get("PUBLIC_CHANNEL_LINK", "https://t.me/NewHindiMovies_WebSeries26").strip()
 BACKUP_CHANNEL_LINK = os.environ.get("BACKUP_CHANNEL_LINK", "https://t.me/backup_channel26").strip()
-PUBLIC_CHANNEL_USERNAME = "@NewHindiMovies_WebSeries26"
-BACKUP_CHANNEL_USERNAME = "@backup_channel26"
+PUBLIC_CHANNEL_USERNAME = os.environ.get("PUBLIC_CHANNEL_USERNAME", "@NewHindiMovies_WebSeries26").strip()
+BACKUP_CHANNEL_USERNAME = os.environ.get("BACKUP_CHANNEL_USERNAME", "@backup_channel26").strip()
 
-WEBSITE_BASE_URL = "https://www.marwadgraphics.in/"
+# Channel 2: Premium APKs Channel
+APK_PUBLIC_CHANNEL_ID = int(os.environ.get("APK_PUBLIC_CHANNEL_ID", "0"))
+APK_PUBLIC_CHANNEL_LINK = os.environ.get("APK_PUBLIC_CHANNEL_LINK", PUBLIC_CHANNEL_LINK).strip()
+APK_PUBLIC_CHANNEL_USERNAME = os.environ.get("APK_PUBLIC_CHANNEL_USERNAME", "@YourPremiumAPKChannel").strip()
+
 AUTO_DELETE_SECONDS = 6 * 3600  # 6 Hours
 SECRET_SALT = "MG26SEC"
 # ================================================================
@@ -41,27 +50,20 @@ try:
 except Exception:
     SELF_BOT_ID = int(BOT_TOKEN.split(":")[0]) if ":" in BOT_TOKEN else 0
 
-# MongoDB Connection
+# MongoDB Connection (Minimal Footprint Schema)
 mongo_client = MongoClient(MONGO_URI)
 db = mongo_client["marwad_cinema_db"]
-posts_col = db["public_posts"]
-files_col = db["private_files"]
+catalog_col = db["master_catalog"]   # Movies & APKs dono ka lightweight metadata + file_ids
 delete_col = db["pending_deletes"]
-movies_col = db["grouped_channel_movies"]
 
-posts_col.create_index("msg_id", unique=True)
-files_col.create_index("msg_id", unique=True)
-movies_col.create_index("movie_key", unique=True)
+catalog_col.create_index("item_key", unique=True)
+catalog_col.create_index("pub_msg_id")
 
-# Private group me bheje gaye single link ka scraped data hold karne ke liye
-PENDING_LINK_DATA = {
-    "url": "",
-    "scraped": None,
-    "ts": 0.0
-}
+PENDING_MOVIE_SCRAPE = {"url": "", "scraped": None, "ts": 0.0}
+PENDING_APK_POSTER = {"url": "", "bytes": None, "ts": 0.0}
 
 
-# ================= TOKEN ENCRYPTION & LINK MASKING =================
+# ================= DYNAMIC LINK & TOKEN GENERATOR (NO DB URL LOCK-IN) =================
 def encode_file_token(msg_id: int) -> str:
     raw = f"{SECRET_SALT}:{msg_id}:{random.randint(100, 999)}".encode("utf-8")
     key = SECRET_SALT.encode("utf-8")
@@ -91,7 +93,7 @@ def mask_url_with_shortener(long_url: str) -> str:
         resp = requests.get(
             f"https://is.gd/create.php?format=simple&url={encoded_url}",
             headers={"User-Agent": "Mozilla/5.0"},
-            timeout=8
+            timeout=6
         )
         short = resp.text.strip()
         if short.startswith("http"):
@@ -103,7 +105,7 @@ def mask_url_with_shortener(long_url: str) -> str:
         resp = requests.get(
             f"https://tinyurl.com/api-create.php?url={encoded_url}",
             headers={"User-Agent": "Mozilla/5.0"},
-            timeout=8
+            timeout=6
         )
         short = resp.text.strip()
         if short.startswith("http"):
@@ -114,7 +116,17 @@ def mask_url_with_shortener(long_url: str) -> str:
     return long_url
 
 
-# ================= SINGLE-URL SCRAPER (POSTER + ALL DETAILS) =================
+def build_dynamic_download_link(private_msg_id: int, use_shortener: bool = True) -> str:
+    """Har baar active TRAFFIC_WEBSITES me se randomly website pick karke fresh link banata hai"""
+    chosen_site = random.choice(TRAFFIC_WEBSITES) if TRAFFIC_WEBSITES else "https://govtyojnamitar.blogspot.com/"
+    token = encode_file_token(private_msg_id)
+    full_url = f"{chosen_site}?v={token}"
+    if use_shortener:
+        return mask_url_with_shortener(full_url)
+    return full_url
+
+
+# ================= HELPER FUNCTIONS =================
 def html_escape(text: str) -> str:
     return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -134,14 +146,105 @@ def get_browser_session(referer: str = ""):
         "User-Agent": "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9,hi;q=0.8",
-        "Connection": "keep-alive",
-        "Upgrade-Insecure-Requests": "1",
     })
     if referer:
         session.headers["Referer"] = referer
     return session
 
 
+def is_image_url(url: str) -> bool:
+    low = url.lower().split("?")[0]
+    if any(low.endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".webp", ".gif")):
+        return True
+    if any(host in url.lower() for host in ("encrypted-tbn", "googleusercontent.com", "i.ibb.co", "postimg.cc", "telegra.ph", "imgur.com", "media-amazon.com")):
+        return True
+    return False
+
+
+def download_image_bytes(img_url: str):
+    try:
+        session = get_browser_session(referer=img_url)
+        r = session.get(img_url, timeout=15)
+        ctype = r.headers.get("Content-Type", "").lower()
+        if r.status_code == 200 and len(r.content) > 2000 and ("image" in ctype or is_image_url(img_url)):
+            return r.content
+    except Exception:
+        pass
+    return None
+
+
+# ================= APK CAPTION SANITIZER & RENDERER =================
+def clean_apk_caption(raw_caption: str, fallback_filename: str) -> str:
+    if not raw_caption or not raw_caption.strip():
+        clean_name = re.sub(r"\.apk$", "", fallback_filename, flags=re.I).replace("_", " ").replace(".", " ").strip()
+        return f"📱 {clean_name} [Premium Unlocked]"
+
+    text = re.sub(r"[\u0980-\u09FF\u0A00-\u0D7F]+", "", raw_caption)
+    text = re.sub(r"https?://[^\s]+", "", text)
+    text = re.sub(r"t\.me/[^\s]+", "", text, flags=re.I)
+    text = re.sub(r"@[a-zA-Z0-9_]+", "", text)
+
+    lines = text.splitlines()
+    cleaned_lines = []
+    skip_patterns = re.compile(
+        r"(release\s*by|released\s*by|how\s*to\s*login|how\s*to\s*setup|watch\s*video|join\s*channel|credit\s*:|mod\s*by\s*:)",
+        re.I
+    )
+
+    for line in lines:
+        s = line.strip()
+        if not s or skip_patterns.search(s):
+            continue
+        if re.fullmatch(r"[☆\*\-\s👉👈•]+", s):
+            continue
+        cleaned_lines.append(s)
+
+    final_lines = []
+    for ln in cleaned_lines:
+        is_div = bool(re.fullmatch(r"[━─=\-_]{5,}", ln))
+        if is_div and final_lines and bool(re.fullmatch(r"[━─=\-_]{5,}", final_lines[-1])):
+            continue
+        final_lines.append(ln)
+
+    while final_lines and re.fullmatch(r"[━─=\-_]{5,}", final_lines[-1]):
+        final_lines.pop()
+
+    body_text = "\n".join(final_lines).strip()
+    if not body_text:
+        clean_name = re.sub(r"\.apk$", "", fallback_filename, flags=re.I).replace("_", " ").strip()
+        body_text = f"📱 {clean_name} [Premium Unlocked]"
+
+    return body_text
+
+
+def render_apk_caption(doc: dict, use_shortener: bool = True) -> str:
+    body_html = html_escape(doc["body"])
+    size_str = html_escape(doc.get("size", "APK"))
+    file_msg_id = doc["file_id"]
+    fresh_link = build_dynamic_download_link(file_msg_id, use_shortener=use_shortener)
+
+    guide_url = html_escape(HOW_TO_DOWNLOAD_LINK if HOW_TO_DOWNLOAD_LINK else PUBLIC_CHANNEL_LINK)
+    apk_ch_url = html_escape(APK_PUBLIC_CHANNEL_LINK)
+    backup_ch_url = html_escape(BACKUP_CHANNEL_LINK)
+
+    return (
+        f"{body_html}\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"📦 <b>App Size:</b> {size_str}  |  🛡️ <b>100% Safe &amp; Tested</b>\n\n"
+        f"🚀 <b>DIRECT TELEGRAM APK FILE</b>\n"
+        f"👇 <b>Tap Below to Download Now</b> 👇\n"
+        f"👉 <a href=\"{html_escape(fresh_link)}\"><b>⚡ DOWNLOAD NOW [FAST SERVER] ⚡</b></a>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"🎥 <b>How to Download (वीडियो देखें):</b>\n"
+        f"👇 <a href=\"{guide_url}\"><b>Click here for Watch Tutorial Video</b></a>\n\n"
+        f"📢 <b>Main APK Channel:</b>👇\n"
+        f"<a href=\"{apk_ch_url}\"><b>{html_escape(APK_PUBLIC_CHANNEL_USERNAME)}</b></a>\n\n"
+        f"🛡️ <b>Backup Channel:</b>👇\n"
+        f"<a href=\"{backup_ch_url}\"><b>{BACKUP_CHANNEL_USERNAME}</b></a>"
+    )
+
+
+# ================= SINGLE-URL MOVIE SCRAPER & RENDERER =================
 def extract_field_by_label(lines: list, label_pattern: str, multiline: bool = False) -> str:
     stop_labels = re.compile(
         r"^(?:NAME|MOVIE\s*NAME|TITLE|GENRE|GENRES|DURATION|RUNTIME|RELEASE\s*YEAR|YEAR|LANGUAGE|AUDIO|SIZE|QUALITY|STARCAST|STAR\s*CAST|CAST|DESCRIPTION|STORYLINE|SYNOPSIS|PLOT|STORY|DOWNLOAD)\s*[:\-–]",
@@ -171,7 +274,6 @@ def extract_field_by_label(lines: list, label_pattern: str, multiline: bool = Fa
 
 
 def scrape_only_given_url(page_url: str) -> dict:
-    """Sirf us ek diye gaye link ko scrape karke Poster + All Details nikalta hai"""
     parsed_u = urllib.parse.urlparse(page_url)
     base_url = f"{parsed_u.scheme}://{parsed_u.netloc}"
     domain_host = parsed_u.netloc
@@ -183,11 +285,9 @@ def scrape_only_given_url(page_url: str) -> dict:
             return {"ok": False, "error": f"HTTP {res.status_code}"}
 
         soup = BeautifulSoup(res.text, "html.parser")
-
         h1_tag = soup.find("h1")
         page_h1 = h1_tag.get_text(" ", strip=True) if h1_tag else ""
 
-        # 1. Poster Image Extract + Download Bytes
         poster_url = ""
         for prop in [("property", "og:image"), ("name", "twitter:image"), ("property", "og:image:secure_url")]:
             meta_img = soup.find("meta", attrs={prop[0]: prop[1]})
@@ -222,7 +322,6 @@ def scrape_only_given_url(page_url: str) -> dict:
             except Exception:
                 poster_bytes = None
 
-        # 2. Clean HTML & Extract All Text Labels
         for junk in soup(["script", "style", "nav", "footer"]):
             junk.decompose()
 
@@ -267,7 +366,6 @@ def scrape_only_given_url(page_url: str) -> dict:
         return {"ok": False, "error": str(e)}
 
 
-# ================= MULTI-QUALITY PARSER & SAME-POST MERGE =================
 QUALITY_ORDER = {"480p": 1, "720p": 2, "1080p": 3, "2160p": 4, "4K": 5, "HD": 6}
 STOPWORDS = {"the", "a", "an", "of", "in", "on", "at", "to", "for", "and", "or", "is", "movie", "full", "hd", "hindi", "bollywood", "dubbed", "esub", "esubs"}
 
@@ -292,7 +390,7 @@ def compute_match_score(query_title: str, candidate_text: str, year: str = "") -
     return score
 
 
-def parse_uploaded_file_info(message) -> dict:
+def parse_uploaded_movie_info(message) -> dict:
     raw_name = ""
     size_bytes = 0
 
@@ -348,7 +446,7 @@ def parse_uploaded_file_info(message) -> dict:
 
     core_words = get_core_words(clean_title)
     norm_key_base = "".join(core_words) if core_words else re.sub(r"[^a-z0-9]+", "", clean_title.lower())
-    movie_key = f"{norm_key_base}_{season_tag.replace(' ', '').lower()}_{year}"
+    movie_key = f"mov_{norm_key_base}_{season_tag.replace(' ', '').lower()}_{year}"
 
     size_str = format_bytes(size_bytes)
     if ep_tag:
@@ -360,7 +458,6 @@ def parse_uploaded_file_info(message) -> dict:
 
     return {
         "clean_title": clean_title,
-        "core_words": core_words,
         "year": year,
         "season_tag": season_tag,
         "movie_key": movie_key,
@@ -372,30 +469,27 @@ def parse_uploaded_file_info(message) -> dict:
     }
 
 
-def find_existing_channel_movie(info: dict):
-    doc = movies_col.find_one({"movie_key": info["movie_key"]})
-    if doc and doc.get("public_msg_id"):
+def find_existing_movie(info: dict):
+    doc = catalog_col.find_one({"item_key": info["movie_key"]})
+    if doc:
         return doc
 
     cutoff = time.time() - (48 * 3600)
-    recent_docs = list(movies_col.find({"updated_at": {"$gte": cutoff}}).sort("updated_at", -1).limit(15))
+    recent_docs = list(catalog_col.find({"type": "movie", "updated_at": {"$gte": cutoff}}).sort("updated_at", -1).limit(15))
     for item in recent_docs:
-        if not item.get("public_msg_id"):
-            continue
         if item.get("season_tag", "") != info["season_tag"]:
             continue
-        sc = compute_match_score(info["clean_title"], item.get("display_title", ""), info["year"])
+        sc = compute_match_score(info["clean_title"], item.get("title", ""), info["year"])
         if sc >= 70:
             return item
-
     return None
 
 
-def render_poster_post_caption(movie_doc: dict) -> tuple:
-    display_title = movie_doc["display_title"]
-    rating_str = movie_doc["rating"]
-    genre_str = movie_doc["genre"]
-    audio_str = movie_doc["audio"]
+def render_movie_caption(movie_doc: dict, use_shortener: bool = True) -> str:
+    display_title = movie_doc["title"]
+    rating_str = movie_doc.get("rating", "8.4/10")
+    genre_str = movie_doc.get("genre", "Action, Drama, Thriller")
+    audio_str = movie_doc.get("audio", "Hindi")
     duration_str = movie_doc.get("duration", "2h 15min")
     starcast_str = movie_doc.get("starcast", "")
     story_str = movie_doc.get("story", "")
@@ -407,10 +501,11 @@ def render_poster_post_caption(movie_doc: dict) -> tuple:
     for item in sorted_items:
         lbl = html_escape(item["label"])
         sz = html_escape(item["size"])
-        lnk = html_escape(item["link"])
+        # DB me sirf file_id save hai -> link har baar dynamically active websites se banega!
+        fresh_link = build_dynamic_download_link(item["file_id"], use_shortener=use_shortener)
         links_lines.append(
             f"🔹 <b>{lbl} [{sz}]</b>\n"
-            f"  👉 <a href=\"{lnk}\"><b>Download Now</b></a>"
+            f"  👉 <a href=\"{html_escape(fresh_link)}\"><b>Download Now</b></a>"
         )
 
     links_block = "\n\n".join(links_lines)
@@ -429,7 +524,7 @@ def render_poster_post_caption(movie_doc: dict) -> tuple:
     main_ch_url = html_escape(PUBLIC_CHANNEL_LINK)
     backup_ch_url = html_escape(BACKUP_CHANNEL_LINK)
 
-    html_caption = (
+    return (
         f"🔥 <b>NEW EXCLUSIVE RELEASE • HD PRINT</b> 🔥\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
         f"🎬 <b>{html_escape(display_title)}</b>\n"
@@ -451,15 +546,12 @@ def render_poster_post_caption(movie_doc: dict) -> tuple:
         f"🛡️ <b>Backup Channel:</b>👇\n"
         f"<a href=\"{backup_ch_url}\"><b>{BACKUP_CHANNEL_USERNAME}</b></a>"
     )
-
-    plain_search_text = f"{display_title}\n{genre_str}\n{starcast_str}\n{story_str}"
-    return html_caption, plain_search_text
 # ==========================================================================
 
 
 @app.route("/")
 def health_check():
-    return "MarwadGraphics Single-Link Scraper & Multi-Quality Bot is Live 24x7!", 200
+    return "MarwadGraphics Dynamic-Routing & Disaster-Recovery Bot is Live!", 200
 
 
 def is_user_subscribed(user_id):
@@ -548,23 +640,6 @@ def send_force_sub_message(chat_id, token_param):
     )
 
 
-def save_public_post_mongo(msg_id, text_content):
-    if not text_content:
-        return
-    clean_text = text_content.strip()
-    title_line = clean_text.splitlines()[0][:85]
-    posts_col.update_one(
-        {"msg_id": msg_id},
-        {"$set": {
-            "msg_id": msg_id,
-            "title": title_line,
-            "search_text": clean_text.lower(),
-            "updated_at": time.time()
-        }},
-        upsert=True
-    )
-
-
 def is_valid_private_upload(m):
     if m.chat.id != PRIVATE_GROUP_ID:
         return False
@@ -573,7 +648,7 @@ def is_valid_private_upload(m):
     return True
 
 
-# 1A. PRIVATE GROUP me Link bhejte hi SIRF USI EK LINK ko scrape karke Poster + All Details ready karna
+# 1A. PRIVATE GROUP URL HANDLER (Image URL for APK OR Movie Page URL for Movie)
 @bot.message_handler(
     func=lambda m: is_valid_private_upload(m) and bool(m.text) and "http" in m.text.lower(),
     content_types=["text"]
@@ -589,9 +664,23 @@ def on_private_group_link_message(message):
     except Exception:
         pass
 
+    img_bytes = download_image_bytes(link)
+    if img_bytes or is_image_url(link):
+        PENDING_APK_POSTER["url"] = link
+        PENDING_APK_POSTER["bytes"] = img_bytes
+        PENDING_APK_POSTER["ts"] = time.time()
+        bot.send_message(
+            ADMIN_ID,
+            f"🖼️ **APK Poster Image Saved!**\n"
+            f"Status: `{'Downloaded HD Image ✅' if img_bytes else 'Direct URL Ready ✅'}`\n\n"
+            f"👉 _Ab 10 minute ke andar Private Group me caption ke saath .apk file bhejein!_",
+            parse_mode="Markdown"
+        )
+        return
+
     status_msg = bot.send_message(
         ADMIN_ID,
-        f"⏳ **Scraping Link Details & Poster...**\n`{link}`",
+        f"⏳ **Scraping Movie Page Details & Poster...**\n`{link}`",
         parse_mode="Markdown",
         disable_web_page_preview=True
     )
@@ -607,76 +696,169 @@ def on_private_group_link_message(message):
         )
         return
 
-    PENDING_LINK_DATA["url"] = link
-    PENDING_LINK_DATA["scraped"] = scraped
-    PENDING_LINK_DATA["ts"] = time.time()
+    PENDING_MOVIE_SCRAPE["url"] = link
+    PENDING_MOVIE_SCRAPE["scraped"] = scraped
+    PENDING_MOVIE_SCRAPE["ts"] = time.time()
 
     poster_ok = "Yes ✅" if (scraped.get("poster_bytes") or scraped.get("poster_url")) else "No ⚠️"
     story_ok = "Yes ✅" if scraped.get("description") else "No ⚠️"
-    cast_ok = "Yes ✅" if scraped.get("starcast") else "No ⚠️"
 
     bot.edit_message_text(
         chat_id=ADMIN_ID,
         message_id=status_msg.message_id,
         text=(
-            f"✅ **Link Scraped & Ready!**\n\n"
+            f"✅ **Movie Link Scraped & Ready!**\n\n"
             f"🎬 **Title:** `{scraped.get('site_name') or 'Detected from file'}`\n"
-            f"🖼️ **Poster:** {poster_ok}  |  📖 **Story:** {story_ok}  |  🌟 **Cast:** {cast_ok}\n\n"
-            f"👉 _Ab 10 minute ke andar Private Group me iski files forward kar dein!_"
+            f"🖼️ **Poster:** {poster_ok}  |  📖 **Story:** {story_ok}\n\n"
+            f"👉 _Ab 10 minute ke andar Private Group me movie files forward kar dein!_"
         ),
         parse_mode="Markdown",
         disable_web_page_preview=True
     )
 
 
-# 1B. PRIVATE GROUP me Files Forward/Upload hone par usi Scraped Poster + Details ke saath Post / Merge karna
+# 1B. PRIVATE GROUP UPLOAD HANDLER (Saves ONLY file_id in MongoDB -> Dynamic Website Routing)
 @bot.message_handler(
     func=is_valid_private_upload,
     content_types=["video", "document", "audio", "photo"]
 )
 def on_private_group_upload(message):
     try:
-        if message.forward_date or message.forward_from or message.forward_from_chat:
-            clean_msg = bot.copy_message(
-                chat_id=PRIVATE_GROUP_ID,
-                from_chat_id=PRIVATE_GROUP_ID,
-                message_id=message.message_id
+        file_name = ""
+        size_bytes = 0
+        if message.document:
+            file_name = message.document.file_name or ""
+            size_bytes = message.document.file_size or 0
+        elif message.video:
+            file_name = message.video.file_name or ""
+            size_bytes = message.video.file_size or 0
+        elif message.audio:
+            file_name = message.audio.file_name or ""
+            size_bytes = message.audio.file_size or 0
+
+        is_apk = file_name.lower().endswith(".apk") or (
+            message.document and (message.document.mime_type or "").lower() == "application/vnd.android.package-archive"
+        )
+
+        # Clean copy in Private Group (caption removed)
+        clean_msg = bot.copy_message(
+            chat_id=PRIVATE_GROUP_ID,
+            from_chat_id=PRIVATE_GROUP_ID,
+            message_id=message.message_id,
+            caption=""
+        )
+        try:
+            bot.delete_message(PRIVATE_GROUP_ID, message.message_id)
+        except Exception:
+            pass
+        target_id = clean_msg.message_id
+
+        # ================= ROUTE 1: PREMIUM APK FILE =================
+        if is_apk:
+            if not APK_PUBLIC_CHANNEL_ID:
+                bot.send_message(ADMIN_ID, "⚠️ `APK_PUBLIC_CHANNEL_ID` Render variables me set nahi hai!")
+                return
+
+            raw_cap = message.caption or ""
+            cleaned_body = clean_apk_caption(raw_cap, file_name)
+            first_line_title = cleaned_body.splitlines()[0][:85]
+            size_str = format_bytes(size_bytes)
+
+            apk_doc = {
+                "item_key": f"apk_{target_id}",
+                "type": "apk",
+                "title": first_line_title,
+                "body": cleaned_body,
+                "size": size_str,
+                "file_id": target_id,  # Sirf file_id save hoga, link nahi!
+                "search_text": cleaned_body.lower(),
+                "updated_at": time.time()
+            }
+
+            apk_post_caption = render_apk_caption(apk_doc, use_shortener=True)
+
+            poster_bytes = None
+            poster_url = ""
+            if (time.time() - PENDING_APK_POSTER["ts"]) <= 600 and (PENDING_APK_POSTER["bytes"] or PENDING_APK_POSTER["url"]):
+                poster_bytes = PENDING_APK_POSTER["bytes"]
+                poster_url = PENDING_APK_POSTER["url"]
+                PENDING_APK_POSTER["bytes"] = None
+                PENDING_APK_POSTER["url"] = ""
+
+            posted_msg = None
+            saved_tg_photo_id = ""
+
+            if poster_bytes:
+                try:
+                    posted_msg = bot.send_photo(
+                        chat_id=APK_PUBLIC_CHANNEL_ID,
+                        photo=poster_bytes,
+                        caption=apk_post_caption,
+                        parse_mode="HTML"
+                    )
+                except Exception:
+                    posted_msg = None
+
+            if not posted_msg and poster_url:
+                try:
+                    posted_msg = bot.send_photo(
+                        chat_id=APK_PUBLIC_CHANNEL_ID,
+                        photo=poster_url,
+                        caption=apk_post_caption,
+                        parse_mode="HTML"
+                    )
+                except Exception:
+                    posted_msg = None
+
+            if not posted_msg:
+                posted_msg = bot.send_message(
+                    chat_id=APK_PUBLIC_CHANNEL_ID,
+                    text=apk_post_caption,
+                    parse_mode="HTML",
+                    disable_web_page_preview=True
+                )
+            elif posted_msg.photo:
+                # Telegram ka permanent photo file_id save karein taaki channel ban hone par /restore se wapas poster lag sake!
+                saved_tg_photo_id = posted_msg.photo[-1].file_id
+
+            apk_doc["pub_msg_id"] = posted_msg.message_id
+            apk_doc["poster_file_id"] = saved_tg_photo_id
+            catalog_col.update_one({"item_key": apk_doc["item_key"]}, {"$set": apk_doc}, upsert=True)
+
+            bot.send_message(
+                ADMIN_ID,
+                f"📱 **Premium APK Auto-Posted!**\n\n"
+                f"📦 **App:** `{first_line_title}`\n"
+                f"🆔 **Saved File ID:** `{target_id}` *(Dynamic Website Routing Active)*\n"
+                f"🖼️ **Poster Backup:** `{'Saved ✅' if saved_tg_photo_id else 'None'}`",
+                parse_mode="Markdown"
             )
-            try:
-                bot.delete_message(PRIVATE_GROUP_ID, message.message_id)
-            except Exception:
-                pass
-            target_id = clean_msg.message_id
-        else:
-            target_id = message.message_id
+            return
 
-        enc_token = encode_file_token(target_id)
-        full_website_link = f"{WEBSITE_BASE_URL}?v={enc_token}"
-        masked_link = mask_url_with_shortener(full_website_link)
-
-        info = parse_uploaded_file_info(message)
+        # ================= ROUTE 2: MOVIES & WEB SERIES =================
+        info = parse_uploaded_movie_info(message)
         base_opt_key = re.sub(r"[^a-z0-9]", "", info["option_label"].lower())
         opt_key = f"{base_opt_key}_{target_id}"
 
+        # Sirf file_id, label, size aur rank save hoga — koi URL nahi!
         new_quality_entry = {
             "label": info["option_label"],
             "size": info["size_str"],
-            "link": masked_link,
+            "file_id": target_id,
             "rank": info["sort_rank"]
         }
 
-        existing_movie = find_existing_channel_movie(info)
+        existing_movie = find_existing_movie(info)
 
-        # CASE A: Same movie pehle se Public Channel me post hai -> Sirf Edit karke link jodein
-        if existing_movie:
+        if existing_movie and existing_movie.get("pub_msg_id"):
             qualities = existing_movie.get("qualities", {})
             slot_to_use = base_opt_key if base_opt_key not in qualities else opt_key
             qualities[slot_to_use] = new_quality_entry
             existing_movie["qualities"] = qualities
 
-            html_caption, plain_search_text = render_poster_post_caption(existing_movie)
-            pub_msg_id = existing_movie["public_msg_id"]
-            has_photo = existing_movie.get("has_photo", False)
+            html_caption = render_movie_caption(existing_movie, use_shortener=True)
+            pub_msg_id = existing_movie["pub_msg_id"]
+            has_photo = bool(existing_movie.get("poster_file_id"))
 
             edited_ok = False
             try:
@@ -700,46 +882,30 @@ def on_private_group_upload(message):
                 bot.send_message(ADMIN_ID, f"⚠️ Post Edit Error: {edit_err}")
 
             if edited_ok:
-                movies_col.update_one(
+                catalog_col.update_one(
                     {"_id": existing_movie["_id"]},
                     {"$set": {"qualities": qualities, "updated_at": time.time()}}
-                )
-                save_public_post_mongo(pub_msg_id, plain_search_text)
-
-                files_col.update_one(
-                    {"msg_id": target_id},
-                    {"$set": {
-                        "msg_id": target_id,
-                        "public_msg_id": pub_msg_id,
-                        "file_name": f"{existing_movie['display_title']} [{info['option_label']}]",
-                        "token": enc_token,
-                        "full_link": full_website_link,
-                        "masked_link": masked_link,
-                        "created_at": time.time()
-                    }},
-                    upsert=True
                 )
 
                 all_q_list = " | ".join([v["label"] for v in sorted(qualities.values(), key=lambda x: x["rank"])])
                 bot.send_message(
                     ADMIN_ID,
-                    f"🔄 **Same Post Updated Successfully!**\n\n"
-                    f"🎬 **Movie:** `{existing_movie['display_title']}`\n"
-                    f"➕ **Added Quality:** `{info['option_label']} [{info['size_str']}]`\n"
-                    f"📦 **All Qualities in Same Post:** `{all_q_list}`",
-                    parse_mode="Markdown",
-                    disable_web_page_preview=True
+                    f"🔄 **Same Movie Post Updated!**\n\n"
+                    f"🎬 **Movie:** `{existing_movie['title']}`\n"
+                    f"➕ **Added Quality:** `{info['option_label']} [{info['size_str']}]` (ID: `{target_id}`)\n"
+                    f"📦 **All Qualities:** `{all_q_list}`",
+                    parse_mode="Markdown"
                 )
                 return
 
-        # CASE B: First file upload -> Pending link ka scraped data (ya inline URL) use karein
+        # First file upload for Movie
         scraped = None
         if info["inline_url"]:
             scraped = scrape_only_given_url(info["inline_url"])
-        elif PENDING_LINK_DATA["scraped"] and (time.time() - PENDING_LINK_DATA["ts"]) <= 600:
-            scraped = PENDING_LINK_DATA["scraped"]
-            PENDING_LINK_DATA["scraped"] = None
-            PENDING_LINK_DATA["url"] = ""
+        elif PENDING_MOVIE_SCRAPE["scraped"] and (time.time() - PENDING_MOVIE_SCRAPE["ts"]) <= 600:
+            scraped = PENDING_MOVIE_SCRAPE["scraped"]
+            PENDING_MOVIE_SCRAPE["scraped"] = None
+            PENDING_MOVIE_SCRAPE["url"] = ""
 
         if scraped and scraped.get("ok"):
             display_title = scraped.get("site_name") or f"{info['clean_title']} {info['season_tag']} ({info['year']})".replace("  ", " ").strip()
@@ -762,12 +928,13 @@ def on_private_group_upload(message):
             story_str = ""
             poster_bytes = None
             poster_url = ""
-            data_source = "No Link Provided (File Info Only)"
+            data_source = "File Info Only"
 
         movie_doc = {
-            "movie_key": info["movie_key"],
+            "item_key": info["movie_key"],
+            "type": "movie",
             "season_tag": info["season_tag"],
-            "display_title": display_title,
+            "title": display_title,
             "rating": rating_str,
             "genre": genre_str,
             "duration": duration_str,
@@ -775,13 +942,14 @@ def on_private_group_upload(message):
             "starcast": starcast_str,
             "story": story_str,
             "qualities": {base_opt_key: new_quality_entry},
+            "search_text": f"{display_title}\n{genre_str}\n{starcast_str}\n{story_str}".lower(),
             "updated_at": time.time()
         }
 
-        html_caption, plain_search_text = render_poster_post_caption(movie_doc)
+        html_caption = render_movie_caption(movie_doc, use_shortener=True)
 
         posted_msg = None
-        poster_attached = False
+        saved_tg_photo_id = ""
 
         if poster_bytes:
             try:
@@ -791,9 +959,8 @@ def on_private_group_upload(message):
                     caption=html_caption,
                     parse_mode="HTML"
                 )
-                poster_attached = True
             except Exception:
-                poster_attached = False
+                posted_msg = None
 
         if not posted_msg and poster_url:
             try:
@@ -803,9 +970,8 @@ def on_private_group_upload(message):
                     caption=html_caption,
                     parse_mode="HTML"
                 )
-                poster_attached = True
             except Exception:
-                poster_attached = False
+                posted_msg = None
 
         if not posted_msg:
             posted_msg = bot.send_message(
@@ -814,36 +980,21 @@ def on_private_group_upload(message):
                 parse_mode="HTML",
                 disable_web_page_preview=True
             )
+        elif posted_msg.photo:
+            saved_tg_photo_id = posted_msg.photo[-1].file_id
 
-        movie_doc["public_msg_id"] = posted_msg.message_id
-        movie_doc["has_photo"] = poster_attached
-        movies_col.update_one({"movie_key": info["movie_key"]}, {"$set": movie_doc}, upsert=True)
-        save_public_post_mongo(posted_msg.message_id, plain_search_text)
+        movie_doc["pub_msg_id"] = posted_msg.message_id
+        movie_doc["poster_file_id"] = saved_tg_photo_id
+        catalog_col.update_one({"item_key": info["movie_key"]}, {"$set": movie_doc}, upsert=True)
 
-        files_col.update_one(
-            {"msg_id": target_id},
-            {"$set": {
-                "msg_id": target_id,
-                "public_msg_id": posted_msg.message_id,
-                "file_name": f"{display_title} [{info['option_label']}]",
-                "token": enc_token,
-                "full_link": full_website_link,
-                "masked_link": masked_link,
-                "created_at": time.time()
-            }},
-            upsert=True
-        )
-
-        poster_status = "Poster Attached ✅" if poster_attached else "Without Poster ⚠️"
         bot.send_message(
             ADMIN_ID,
             f"🚀 **New Movie Post Created!**\n\n"
             f"🎬 **Title:** `{display_title}`\n"
-            f"🎞️ **Quality:** `{info['option_label']} [{info['size_str']}]`\n"
-            f"🌐 **Source:** `{data_source}`\n"
-            f"🖼️ **Poster:** {poster_status}",
-            parse_mode="Markdown",
-            disable_web_page_preview=True
+            f"🎞️ **Quality:** `{info['option_label']} [{info['size_str']}]` (ID: `{target_id}`)\n"
+            f"📡 **Source:** `{data_source}`\n"
+            f"🖼️ **Poster Backup:** `{'Saved ✅' if saved_tg_photo_id else 'None'}`",
+            parse_mode="Markdown"
         )
     except Exception as e:
         try:
@@ -852,37 +1003,78 @@ def on_private_group_upload(message):
             pass
 
 
-# 2. PUBLIC CHANNEL me manual post dalne par bhi MongoDB me save karna
-@bot.channel_post_handler(content_types=["photo", "video", "document", "text"])
-def on_public_channel_post(message):
-    if message.chat.id != PUBLIC_CHANNEL_ID:
+# ================= DISASTER RECOVERY COMMAND: /restore =================
+@bot.message_handler(commands=["restore"])
+def on_restore_channel(message):
+    """Agar kabhi Public Channel ban ho jaye to naye channel me saare posts + posters auto-repost karta hai"""
+    if message.from_user.id != ADMIN_ID:
         return
-    text_data = message.caption or message.text or ""
-    save_public_post_mongo(message.message_id, text_data)
 
+    parts = message.text.strip().lower().split()
+    target_type = parts[1] if len(parts) > 1 else "all"
 
-@bot.message_handler(
-    func=lambda m: m.chat.type == "private"
-    and m.from_user.id == ADMIN_ID
-    and m.forward_from_chat
-    and m.forward_from_chat.id == PUBLIC_CHANNEL_ID,
-    content_types=["photo", "video", "document", "text"]
-)
-def on_admin_forward_public_post(message):
-    text_data = message.caption or message.text or ""
-    orig_id = message.forward_from_message_id
-    if orig_id and text_data:
-        save_public_post_mongo(orig_id, text_data)
-        total_indexed = posts_col.count_documents({})
+    if target_type not in ("movies", "apks", "all"):
         bot.reply_to(
             message,
-            f"✅ **Post Saved to Search Index!** (Total: {total_indexed})\n"
-            f"_यह पोस्ट अब सर्च रिज़ल्ट्स में दिखेगा।_",
+            "ℹ️ **Usage:**\n"
+            "`/restore movies` — Saari movies naye Movies Channel me repost karein\n"
+            "`/restore apks` — Saare APKs naye APK Channel me repost karein\n"
+            "`/restore all` — Dono channels ke saare posts restore karein",
             parse_mode="Markdown"
         )
+        return
+
+    query_filter = {}
+    if target_type == "movies":
+        query_filter = {"type": "movie"}
+    elif target_type == "apks":
+        query_filter = {"type": "apk"}
+
+    items = list(catalog_col.find(query_filter).sort("_id", 1))
+    if not items:
+        bot.reply_to(message, "⚠️ Database me restore karne ke liye koi post nahi mili.")
+        return
+
+    status = bot.reply_to(message, f"🔄 **Restoring {len(items)} posts...** Kripya intezar karein (har post me 3 sec gap rahega taaki flood limit na lage).")
+
+    success_count = 0
+    for doc in items:
+        try:
+            if doc.get("type") == "apk":
+                if not APK_PUBLIC_CHANNEL_ID:
+                    continue
+                target_ch = APK_PUBLIC_CHANNEL_ID
+                caption_html = render_apk_caption(doc, use_shortener=True)
+            else:
+                target_ch = PUBLIC_CHANNEL_ID
+                caption_html = render_movie_caption(doc, use_shortener=True)
+
+            poster_fid = doc.get("poster_file_id", "")
+            new_msg = None
+            if poster_fid:
+                try:
+                    new_msg = bot.send_photo(chat_id=target_ch, photo=poster_fid, caption=caption_html, parse_mode="HTML")
+                except Exception:
+                    new_msg = None
+
+            if not new_msg:
+                new_msg = bot.send_message(chat_id=target_ch, text=caption_html, parse_mode="HTML", disable_web_page_preview=True)
+
+            catalog_col.update_one({"_id": doc["_id"]}, {"$set": {"pub_msg_id": new_msg.message_id}})
+            success_count += 1
+            time.sleep(3)
+        except Exception:
+            time.sleep(3)
+
+    bot.edit_message_text(
+        chat_id=message.chat.id,
+        message_id=status.message_id,
+        text=f"✅ **Channel Restore Complete!**\nTotal Restored Posts: **{success_count}/{len(items)}**",
+        parse_mode="Markdown"
+    )
 
 
-# 3. /start COMMAND
+# ================= USER SEARCH & DYNAMIC RE-GENERATION =================
 @bot.message_handler(commands=["start"])
 def on_start(message):
     parts = message.text.split(maxsplit=1)
@@ -893,13 +1085,15 @@ def on_start(message):
         else:
             send_force_sub_message(message.chat.id, token_param)
     else:
-        markup = InlineKeyboardMarkup()
-        markup.add(InlineKeyboardButton("📢 Join Main Channel", url=PUBLIC_CHANNEL_LINK))
+        markup = InlineKeyboardMarkup(row_width=1)
+        markup.add(InlineKeyboardButton("🎬 Join Movies & Series Channel", url=PUBLIC_CHANNEL_LINK))
+        if APK_PUBLIC_CHANNEL_ID:
+            markup.add(InlineKeyboardButton("📱 Join Premium APKs Channel", url=APK_PUBLIC_CHANNEL_LINK))
         bot.send_message(
             message.chat.id,
-            "🎬 **Welcome to New Hindi Movies & Web Series Bot**\n\n"
-            "Type and send any **Movie or Web Series name** to search and get its link.\n"
-            "_किसी भी मूवी या वेब सीरीज़ का नाम लिखकर भेजें और तुरंत लिंक पाएं।_",
+            "👋 **Welcome! Search Movies, Web Series & Premium APKs**\n\n"
+            "Type and send any **Movie, Web Series, or App name** to search and get its link.\n"
+            "_किसी भी मूवी, वेब सीरीज़ या प्रीमियम ऐप का नाम लिखकर भेजें और तुरंत लिंक पाएं।_",
             reply_markup=markup,
             parse_mode="Markdown"
         )
@@ -923,25 +1117,34 @@ def on_verify_click(call):
         )
 
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith("pubpost_"))
-def on_send_public_post(call):
-    try:
-        pub_msg_id = int(call.data.replace("pubpost_", "", 1))
-        bot.answer_callback_query(call.id, "📩 Sending post...")
-        bot.copy_message(
-            chat_id=call.message.chat.id,
-            from_chat_id=PUBLIC_CHANNEL_ID,
-            message_id=pub_msg_id
-        )
-    except Exception:
-        bot.answer_callback_query(
-            call.id,
-            "❌ Post unavailable.\nयह पोस्ट अब चैनल में उपलब्ध नहीं है।",
-            show_alert=True
-        )
+def send_catalog_item_to_user(chat_id: int, doc: dict):
+    """User search karne par fresh random website links ke saath post bhejta hai"""
+    if doc.get("type") == "apk":
+        caption_html = render_apk_caption(doc, use_shortener=True)
+    else:
+        caption_html = render_movie_caption(doc, use_shortener=True)
+
+    poster_fid = doc.get("poster_file_id", "")
+    if poster_fid:
+        try:
+            bot.send_photo(chat_id=chat_id, photo=poster_fid, caption=caption_html, parse_mode="HTML")
+            return
+        except Exception:
+            pass
+    bot.send_message(chat_id=chat_id, text=caption_html, parse_mode="HTML", disable_web_page_preview=True)
 
 
-# 4. USER SEARCH HANDLER
+@bot.callback_query_handler(func=lambda call: call.data.startswith("cat_"))
+def on_catalog_button_click(call):
+    item_key = call.data.replace("cat_", "", 1)
+    doc = catalog_col.find_one({"item_key": item_key})
+    if not doc:
+        bot.answer_callback_query(call.id, "❌ Item not found.", show_alert=True)
+        return
+    bot.answer_callback_query(call.id, "📩 Generating fresh download links...")
+    send_catalog_item_to_user(call.message.chat.id, doc)
+
+
 @bot.message_handler(
     func=lambda m: m.chat.type == "private" and m.text and not m.text.startswith("/"),
     content_types=["text"]
@@ -951,8 +1154,8 @@ def on_user_search(message):
     if len(query) < 2:
         bot.reply_to(
             message,
-            "✍️ **Please enter a valid movie or series name.**\n"
-            "_कृपया मूवी या वेब सीरीज़ का पूरा नाम लिखें।_",
+            "✍️ **Please enter a valid movie, series, or app name.**\n"
+            "_कृपया मूवी, वेब सीरीज़ या ऐप का पूरा नाम लिखें।_",
             parse_mode="Markdown"
         )
         return
@@ -961,16 +1164,18 @@ def on_user_search(message):
     if not keywords:
         keywords = [query]
 
-    mongo_filter = {"$and": [{"search_text": {"$regex": kw, "$options": "i"}} for kw in keywords]}
-    matches = list(posts_col.find(mongo_filter).sort("msg_id", -1).limit(6))
+    mongo_filter = {"$and": [{"search_text": {"$regex": re.escape(kw), "$options": "i"}} for kw in keywords]}
+    matches = list(catalog_col.find(mongo_filter).sort("updated_at", -1).limit(6))
 
     if not matches:
-        markup = InlineKeyboardMarkup()
-        markup.add(InlineKeyboardButton("📢 Browse Main Channel", url=PUBLIC_CHANNEL_LINK))
+        markup = InlineKeyboardMarkup(row_width=1)
+        markup.add(InlineKeyboardButton("🎬 Browse Movies Channel", url=PUBLIC_CHANNEL_LINK))
+        if APK_PUBLIC_CHANNEL_ID:
+            markup.add(InlineKeyboardButton("📱 Browse Premium APKs Channel", url=APK_PUBLIC_CHANNEL_LINK))
         bot.reply_to(
             message,
             f"😕 **No results found for '{message.text}'**\n"
-            f"Check the spelling or browse our Main Channel directly.\n"
+            f"Check the spelling or browse our channels directly.\n"
             f"_इस नाम से कोई पोस्ट नहीं मिली, स्पेलिंग चेक करें या चैनल पर देखें।_",
             reply_markup=markup,
             parse_mode="Markdown"
@@ -978,25 +1183,19 @@ def on_user_search(message):
         return
 
     if len(matches) == 1:
-        try:
-            bot.copy_message(
-                chat_id=message.chat.id,
-                from_chat_id=PUBLIC_CHANNEL_ID,
-                message_id=matches[0]["msg_id"]
-            )
-            return
-        except Exception:
-            pass
+        send_catalog_item_to_user(message.chat.id, matches[0])
+        return
 
     markup = InlineKeyboardMarkup(row_width=1)
     for item in matches:
-        btn_title = item.get("title", "Open Post")
-        markup.add(InlineKeyboardButton(f"🎬 {btn_title}", callback_data=f"pubpost_{item['msg_id']}"))
+        icon = "📱" if item.get("type") == "apk" else "🎬"
+        btn_title = item.get("title", "Open")[:55]
+        markup.add(InlineKeyboardButton(f"{icon} {btn_title}", callback_data=f"cat_{item['item_key']}"))
 
     bot.reply_to(
         message,
         f"🔍 **Search Results for '{message.text}'**\n"
-        f"_नीचे क्लिक करके अपना पोस्ट और डाउनलोड लिंक लें:_",
+        f"_नीचे क्लिक करके ताज़ा डाउनलोड लिंक पाएं:_",
         reply_markup=markup,
         parse_mode="Markdown"
     )

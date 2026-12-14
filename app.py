@@ -22,7 +22,7 @@ APK_HOW_TO_DOWNLOAD_LINK = os.environ.get("APK_HOW_TO_DOWNLOAD_LINK", HOW_TO_DOW
 
 MASK_BASE_URL = os.environ.get("MASK_BASE_URL", "https://movies-webseries-bot.onrender.com").strip().rstrip("/")
 
-TRAFFIC_WEBSITES_RAW = os.environ.get("TRAFFIC_WEBSITES", "https://govtyojnamitar.blogspot.com/").strip()
+TRAFFIC_WEBSITES_RAW = os.environ.get("TRAFFIC_WEBSITES", "https://govtyojanamitar.blogspot.com/").strip()
 TRAFFIC_WEBSITES = [u.strip().rstrip("/") + "/" for u in TRAFFIC_WEBSITES_RAW.split(",") if u.strip()]
 
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "9285692184"))

@@ -22,7 +22,7 @@ APK_HOW_TO_DOWNLOAD_LINK = os.environ.get("APK_HOW_TO_DOWNLOAD_LINK", HOW_TO_DOW
 
 MASK_BASE_URL = os.environ.get("MASK_BASE_URL", "https://movies-webseries-bot.onrender.com").strip().rstrip("/")
 
-TRAFFIC_WEBSITES_RAW = os.environ.get("TRAFFIC_WEBSITES", "https://govtyojanamitar.blogspot.com/").strip()
+TRAFFIC_WEBSITES_RAW = os.environ.get("TRAFFIC_WEBSITES", "https://govtyojanamitra.blogspot.com/").strip()
 TRAFFIC_WEBSITES = [u.strip().rstrip("/") + "/" for u in TRAFFIC_WEBSITES_RAW.split(",") if u.strip()]
 
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "9285692184"))
@@ -63,19 +63,18 @@ catalog_col.create_index("pub_msg_id")
 
 PENDING_MOVIE_SCRAPE = {"url": "", "scraped": None, "ts": 0.0}
 PENDING_APK_POSTER = {"url": "", "bytes": None, "tg_file_id": "", "ts": 0.0}
-POST_URL_CACHE = {}  # {site_base: {"urls": [...], "ts": 0.0}}
+POST_URL_CACHE = {}
 
 
 # ================= DIRECT POST URL FETCHER (ZERO HOMEPAGE) =================
 def get_random_post_url_for_site(site_base: str) -> str:
-    """Website ke Blogger feed/sitemap se direct post ka .html link nikalta hai taaki homepage na khule"""
     now = time.time()
     cached = POST_URL_CACHE.get(site_base)
     if cached and cached["urls"] and (now - cached["ts"]) < 1800:
         return random.choice(cached["urls"])
 
     found_urls = []
-    # 1. Blogger JSON Feed (sabse fast aur reliable)
+    # 1. Blogger JSON Feed
     try:
         feed_url = f"{site_base.rstrip('/')}/feeds/posts/default?alt=json&max-results=25"
         r = requests.get(feed_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=6)
@@ -141,14 +140,14 @@ def build_dynamic_download_link(private_msg_id: int, use_shortener: bool = True)
 
 @app.route("/d/<token>")
 def masked_redirect_router(token):
-    chosen_site = random.choice(TRAFFIC_WEBSITES) if TRAFFIC_WEBSITES else "https://govtyojnamitar.blogspot.com/"
+    chosen_site = random.choice(TRAFFIC_WEBSITES) if TRAFFIC_WEBSITES else "https://govtyojanamitra.blogspot.com/"
     safe_token = re.sub(r"[^a-zA-Z0-9_\-]", "", token)
     direct_post_url = get_random_post_url_for_site(chosen_site)
     sep = "&" if "?" in direct_post_url else "?"
     return redirect(f"{direct_post_url}{sep}m=1&v={safe_token}", code=302)
 
 
-# ================= HELPER FUNCTIONS & GOOGLE IMAGE UNWRAPPER =================
+# ================= HELPER FUNCTIONS & STRICT IMAGE DETECTOR =================
 def html_escape(text: str) -> str:
     return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -175,18 +174,25 @@ def get_browser_session(referer: str = ""):
 
 
 def extract_real_image_url(raw_url: str) -> tuple:
+    """
+    Sirf asli image URLs (ya Google image URLs) ko True return karta hai.
+    Normal movie webpages ke liye False return karega!
+    """
     parsed = urllib.parse.urlparse(raw_url)
     host = parsed.netloc.lower()
     path = parsed.path.lower()
     qs = urllib.parse.parse_qs(parsed.query)
 
+    # 1. Google /imgres?imgurl=... link unwrap
     if "google." in host and "imgurl" in qs:
         real_img = urllib.parse.unquote(qs["imgurl"][0])
         return real_img, True, False
 
+    # 2. Google Search Page URL (google.com/search?...&udm=2)
     if "google." in host and "/search" in path:
         return raw_url, False, True
 
+    # 3. Short Google image link (images.app.goo.gl / share.google)
     if "goo.gl" in host or "share.google" in host or "gstatic.com" in host or "googleusercontent.com" in host:
         try:
             session = get_browser_session()
@@ -196,7 +202,7 @@ def extract_real_image_url(raw_url: str) -> tuple:
             f_qs = urllib.parse.parse_qs(f_parsed.query)
             if "imgurl" in f_qs:
                 return urllib.parse.unquote(f_qs["imgurl"][0]), True, False
-            if "image" in r.headers.get("Content-Type", "").lower():
+            if r.headers.get("Content-Type", "").lower().startswith("image/"):
                 return final_u, True, False
             soup = BeautifulSoup(r.text, "html.parser")
             og = soup.find("meta", property="og:image")
@@ -206,6 +212,7 @@ def extract_real_image_url(raw_url: str) -> tuple:
             pass
         return raw_url, True, False
 
+    # 4. Direct image extension or dedicated image-hosting domains
     if any(path.endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".webp", ".gif")):
         return raw_url, True, False
     if any(h in host for h in ("i.ibb.co", "postimg.cc", "telegra.ph", "imgur.com", "media-amazon.com", "play-lh.googleusercontent.com")):
@@ -215,11 +222,12 @@ def extract_real_image_url(raw_url: str) -> tuple:
 
 
 def download_image_bytes(img_url: str):
+    """Strict image downloader: sirf tabhi bytes return karega jab Content-Type asli image/ ho"""
     try:
         session = get_browser_session(referer=img_url)
         r = session.get(img_url, timeout=15)
         ctype = r.headers.get("Content-Type", "").lower()
-        if r.status_code == 200 and len(r.content) > 1500 and ("image" in ctype or not r.text.strip().startswith("<!DOCTYPE")):
+        if r.status_code == 200 and len(r.content) > 1500 and ctype.startswith("image/"):
             return r.content
     except Exception:
         pass
@@ -343,25 +351,35 @@ def scrape_only_given_url(page_url: str) -> dict:
         page_h1 = h1_tag.get_text(" ", strip=True) if h1_tag else ""
 
         poster_url = ""
+        # 1. Meta tags (og:image / twitter:image / image_src)
         for prop in [("property", "og:image"), ("name", "twitter:image"), ("property", "og:image:secure_url")]:
             meta_img = soup.find("meta", attrs={prop[0]: prop[1]})
             if meta_img and meta_img.get("content"):
                 cand = urllib.parse.urljoin(page_url, meta_img["content"].strip())
-                if cand.startswith("http") and "logo" not in cand.lower():
+                if cand.startswith("http") and "logo" not in cand.lower() and "icon" not in cand.lower():
                     poster_url = cand
                     break
 
         if not poster_url:
-            for img in soup.find_all("img"):
+            link_img = soup.find("link", rel="image_src")
+            if link_img and link_img.get("href"):
+                cand = urllib.parse.urljoin(page_url, link_img["href"].strip())
+                if cand.startswith("http"):
+                    poster_url = cand
+
+        # 2. Content area images (article / entry-content / post-body)
+        if not poster_url:
+            content_box = soup.find(["article", "main"]) or soup.find("div", class_=re.compile(r"(entry-content|post-body|movie|content|single)", re.I)) or soup
+            for img in content_box.find_all("img"):
                 for attr in ("data-src", "data-lazy-src", "data-original", "data-full-url", "src"):
                     val = img.get(attr)
                     if not val or val.startswith("data:image"):
                         continue
                     cand = urllib.parse.urljoin(page_url, val.strip())
                     low = cand.lower()
-                    if any(bad in low for bad in ["logo", "icon", "avatar", "banner", "ads", "telegram", "whatsapp", "spinner", "1x1", "flag"]):
+                    if any(bad in low for bad in ["logo", "icon", "avatar", "banner", "ads", "telegram", "whatsapp", "spinner", "1x1", "flag", "share"]):
                         continue
-                    if any(ext in low for ext in [".jpg", ".jpeg", ".png", ".webp"]) or "poster" in low or "upload" in low or "image" in low:
+                    if any(ext in low for ext in [".jpg", ".jpeg", ".png", ".webp"]) or "poster" in low or "upload" in low or "image" in low or "wp-content" in low:
                         poster_url = cand
                         break
                 if poster_url:
@@ -371,7 +389,8 @@ def scrape_only_given_url(page_url: str) -> dict:
         if poster_url:
             try:
                 img_r = session.get(poster_url, headers={"Referer": page_url}, timeout=20)
-                if img_r.status_code == 200 and len(img_r.content) > 2500:
+                ctype = img_r.headers.get("Content-Type", "").lower()
+                if img_r.status_code == 200 and len(img_r.content) > 2000 and ("image" in ctype or not img_r.text.strip().startswith("<!DOCTYPE")):
                     poster_bytes = img_r.content
             except Exception:
                 poster_bytes = None
@@ -701,7 +720,7 @@ def is_valid_private_upload(m):
     return True
 
 
-# 1A. PRIVATE GROUP URL HANDLER
+# 1A. PRIVATE GROUP URL HANDLER (Image URL -> APK Poster | Webpage URL -> Movie Scraper)
 @bot.message_handler(
     func=lambda m: is_valid_private_upload(m) and bool(m.text) and "http" in m.text.lower(),
     content_types=["text"]
@@ -727,9 +746,9 @@ def on_private_group_link_message(message):
         )
         return
 
-    img_bytes = download_image_bytes(real_url)
-
-    if is_img or img_bytes:
+    # Sirf tabhi APK Poster mane jab URL asli image link ho!
+    if is_img:
+        img_bytes = download_image_bytes(real_url)
         PENDING_APK_POSTER["url"] = real_url
         PENDING_APK_POSTER["bytes"] = img_bytes
         PENDING_APK_POSTER["tg_file_id"] = ""
@@ -743,6 +762,7 @@ def on_private_group_link_message(message):
         )
         return
 
+    # Baaki sabhi URLs ko Movie/WebSeries page samajh kar scrape karein
     status_msg = bot.send_message(
         ADMIN_ID,
         f"⏳ **Scraping Movie Page Details & Poster...**\n`{raw_link}`",

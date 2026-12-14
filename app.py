@@ -18,6 +18,7 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 MONGO_URI = os.environ.get("MONGO_URI", "").strip()
 HOW_TO_DOWNLOAD_LINK = os.environ.get("HOW_TO_DOWNLOAD_LINK", "https://t.me/NewHindiMovies_WebSeries26").strip()
 
+# Comma-separated active websites for dynamic real-time traffic rotation
 TRAFFIC_WEBSITES_RAW = os.environ.get("TRAFFIC_WEBSITES", "https://govtyojnamitar.blogspot.com/").strip()
 TRAFFIC_WEBSITES = [u.strip().rstrip("/") + "/" for u in TRAFFIC_WEBSITES_RAW.split(",") if u.strip()]
 
@@ -33,9 +34,9 @@ PUBLIC_CHANNEL_USERNAME = os.environ.get("PUBLIC_CHANNEL_USERNAME", "@NewHindiMo
 BACKUP_CHANNEL_USERNAME = os.environ.get("BACKUP_CHANNEL_USERNAME", "@backup_channel26").strip()
 
 # Channel 2: Premium APKs Channel
-APK_PUBLIC_CHANNEL_ID = int(os.environ.get("APK_PUBLIC_CHANNEL_ID", "0"))
-APK_PUBLIC_CHANNEL_LINK = os.environ.get("APK_PUBLIC_CHANNEL_LINK", PUBLIC_CHANNEL_LINK).strip()
-APK_PUBLIC_CHANNEL_USERNAME = os.environ.get("APK_PUBLIC_CHANNEL_USERNAME", "@YourPremiumAPKChannel").strip()
+APK_PUBLIC_CHANNEL_ID = int(os.environ.get("APK_PUBLIC_CHANNEL_ID", "-1005789161578"))
+APK_PUBLIC_CHANNEL_LINK = os.environ.get("APK_PUBLIC_CHANNEL_LINK", https://t.me/premium_apk_files).strip()
+APK_PUBLIC_CHANNEL_USERNAME = os.environ.get("APK_PUBLIC_CHANNEL_USERNAME", "@premium_apk_files").strip()
 
 AUTO_DELETE_SECONDS = 6 * 3600  # 6 Hours
 SECRET_SALT = "MG26SEC"
@@ -49,6 +50,7 @@ try:
 except Exception:
     SELF_BOT_ID = int(BOT_TOKEN.split(":")[0]) if ":" in BOT_TOKEN else 0
 
+# MongoDB Connection (Lightweight Master Catalog)
 mongo_client = MongoClient(MONGO_URI)
 db = mongo_client["marwad_cinema_db"]
 catalog_col = db["master_catalog"]
@@ -86,12 +88,15 @@ def decode_file_token(token: str):
 
 
 def mask_url_with_shortener(long_url: str) -> str:
+    """India-friendly link masking (TinyURL primary, Clck.ru backup — no is.gd DNS block)"""
     encoded_url = urllib.parse.quote(long_url, safe="")
+
+    # 1. TinyURL
     try:
         resp = requests.get(
-            f"https://is.gd/create.php?format=simple&url={encoded_url}",
+            f"https://tinyurl.com/api-create.php?url={encoded_url}",
             headers={"User-Agent": "Mozilla/5.0"},
-            timeout=6
+            timeout=8
         )
         short = resp.text.strip()
         if short.startswith("http"):
@@ -99,11 +104,12 @@ def mask_url_with_shortener(long_url: str) -> str:
     except Exception:
         pass
 
+    # 2. Clck.ru
     try:
         resp = requests.get(
-            f"https://tinyurl.com/api-create.php?url={encoded_url}",
+            f"https://clck.ru/--?url={encoded_url}",
             headers={"User-Agent": "Mozilla/5.0"},
-            timeout=6
+            timeout=8
         )
         short = resp.text.strip()
         if short.startswith("http"):
@@ -151,19 +157,24 @@ def get_browser_session(referer: str = ""):
 
 def extract_real_image_url(raw_url: str) -> tuple:
     """
-    Google Images ke lamba link (google.com/imgres?imgurl=... ya images.app.goo.gl)
-    se asli direct image URL nikalta hai. Returns (real_url, is_google_or_image_link)
+    Google Images ke direct ya search URLs ko pehchanta hai.
+    Returns (real_url, is_image_link, is_google_search_page)
     """
     parsed = urllib.parse.urlparse(raw_url)
     host = parsed.netloc.lower()
+    path = parsed.path.lower()
     qs = urllib.parse.parse_qs(parsed.query)
 
     # 1. Google /imgres?imgurl=... link unwrap
     if "google." in host and "imgurl" in qs:
         real_img = urllib.parse.unquote(qs["imgurl"][0])
-        return real_img, True
+        return real_img, True, False
 
-    # 2. Short Google image link (images.app.goo.gl / share.google)
+    # 2. Google Search Page URL (google.com/search?...&udm=2)
+    if "google." in host and "/search" in path:
+        return raw_url, False, True
+
+    # 3. Short Google image link (images.app.goo.gl / share.google)
     if "goo.gl" in host or "share.google" in host or "gstatic.com" in host or "googleusercontent.com" in host:
         try:
             session = get_browser_session()
@@ -172,26 +183,24 @@ def extract_real_image_url(raw_url: str) -> tuple:
             f_parsed = urllib.parse.urlparse(final_u)
             f_qs = urllib.parse.parse_qs(f_parsed.query)
             if "imgurl" in f_qs:
-                return urllib.parse.unquote(f_qs["imgurl"][0]), True
+                return urllib.parse.unquote(f_qs["imgurl"][0]), True, False
             if "image" in r.headers.get("Content-Type", "").lower():
-                return final_u, True
-            # HTML me og:image check karein
+                return final_u, True, False
             soup = BeautifulSoup(r.text, "html.parser")
             og = soup.find("meta", property="og:image")
             if og and og.get("content"):
-                return og["content"].strip(), True
+                return og["content"].strip(), True, False
         except Exception:
             pass
-        return raw_url, True
+        return raw_url, True, False
 
-    # 3. Direct image extension or known image hosts
-    low_path = parsed.path.lower()
-    if any(low_path.endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".webp", ".gif")):
-        return raw_url, True
+    # 4. Direct image extension or known image hosts
+    if any(path.endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".webp", ".gif")):
+        return raw_url, True, False
     if any(h in host for h in ("i.ibb.co", "postimg.cc", "telegra.ph", "imgur.com", "media-amazon.com", "play-lh.googleusercontent.com")):
-        return raw_url, True
+        return raw_url, True, False
 
-    return raw_url, False
+    return raw_url, False, False
 
 
 def download_image_bytes(img_url: str):
@@ -212,7 +221,9 @@ def clean_apk_caption(raw_caption: str, fallback_filename: str) -> str:
         clean_name = re.sub(r"\.apk$", "", fallback_filename, flags=re.I).replace("_", " ").replace(".", " ").strip()
         return f"📱 {clean_name} [Premium Unlocked]"
 
+    # Remove non-English regional scripts (Bengali, etc.)
     text = re.sub(r"[\u0980-\u09FF\u0A00-\u0D7F]+", "", raw_caption)
+    # Remove all URLs and @mentions
     text = re.sub(r"https?://[^\s]+", "", text)
     text = re.sub(r"t\.me/[^\s]+", "", text, flags=re.I)
     text = re.sub(r"@[a-zA-Z0-9_]+", "", text)
@@ -696,7 +707,16 @@ def on_private_group_link_message(message):
     except Exception:
         pass
 
-    real_url, is_img = extract_real_image_url(raw_link)
+    real_url, is_img, is_gsearch = extract_real_image_url(raw_link)
+    if is_gsearch:
+        bot.send_message(
+            ADMIN_ID,
+            "⚠️ **Yeh Google Search Page ka link hai (direct image link nahi)!**\n"
+            "👉 Google par image ko **long-press karke 'Open image in new tab'** se link copy karein, ya **seedha photo gallery se group me bhej dein**!",
+            parse_mode="Markdown"
+        )
+        return
+
     img_bytes = download_image_bytes(real_url)
 
     if is_img or img_bytes:
@@ -752,7 +772,7 @@ def on_private_group_link_message(message):
     )
 
 
-# 1B. PRIVATE GROUP PHOTO HANDLER (Agar aap seedha photo bhejein APK poster ke liye)
+# 1B. PRIVATE GROUP PHOTO HANDLER (Direct gallery photo for APK poster)
 @bot.message_handler(
     func=is_valid_private_upload,
     content_types=["photo"]

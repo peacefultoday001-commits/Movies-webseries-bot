@@ -35,7 +35,7 @@ BACKUP_CHANNEL_USERNAME = os.environ.get("BACKUP_CHANNEL_USERNAME", "@backup_cha
 
 # Channel 2: Premium APKs Channel
 APK_PUBLIC_CHANNEL_ID = int(os.environ.get("APK_PUBLIC_CHANNEL_ID", "-1005789161578"))
-APK_PUBLIC_CHANNEL_LINK = os.environ.get("APK_PUBLIC_CHANNEL_LINK", https://t.me/premium_apk_files).strip()
+APK_PUBLIC_CHANNEL_LINK = os.environ.get("APK_PUBLIC_CHANNEL_LINK", "https://t.me/premium_apk_files").strip()
 APK_PUBLIC_CHANNEL_USERNAME = os.environ.get("APK_PUBLIC_CHANNEL_USERNAME", "@premium_apk_files").strip()
 
 AUTO_DELETE_SECONDS = 6 * 3600  # 6 Hours

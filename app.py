@@ -1,7 +1,6 @@
 import os
 import re
 import json
-import base64
 import random
 import time
 import threading
@@ -15,11 +14,15 @@ from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 # ================= RENDER ENVIRONMENT VARIABLES =================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-MONGO_URI = os.environ.get("MONGO_URI", "").strip()
+
+# Ek ya multiple MongoDB URIs comma (,) se alag karke dalein (Auto-Failover ke liye)
+MONGO_URIS_RAW = os.environ.get("MONGO_URIS", os.environ.get("MONGO_URI", "")).strip()
+MONGO_URI_LIST = [u.strip() for u in MONGO_URIS_RAW.split(",") if u.strip()]
 
 HOW_TO_DOWNLOAD_LINK = os.environ.get("HOW_TO_DOWNLOAD_LINK", "https://t.me/NewHindiMovies_WebSeries26").strip()
 APK_HOW_TO_DOWNLOAD_LINK = os.environ.get("APK_HOW_TO_DOWNLOAD_LINK", HOW_TO_DOWNLOAD_LINK).strip()
 
+# Render service rename karne ke baad yahan naya short URL dalein (e.g. https://getfilesontelegram.onrender.com)
 MASK_BASE_URL = os.environ.get("MASK_BASE_URL", "https://movies-webseries-bot.onrender.com").strip().rstrip("/")
 
 TRAFFIC_WEBSITES_RAW = os.environ.get("TRAFFIC_WEBSITES", "https://govtyojanamitra.blogspot.com/").strip()
@@ -42,7 +45,7 @@ APK_PUBLIC_CHANNEL_LINK = os.environ.get("APK_PUBLIC_CHANNEL_LINK", "https://t.m
 APK_PUBLIC_CHANNEL_USERNAME = os.environ.get("APK_PUBLIC_CHANNEL_USERNAME", "@premium_apk_files").strip()
 
 AUTO_DELETE_SECONDS = 6 * 3600  # 6 Hours
-SECRET_SALT = "MG26SEC"
+TOKEN_XOR_KEY = 739157  # Numeric obfuscation key for ultra-short links
 # ================================================================
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=4)
@@ -53,13 +56,77 @@ try:
 except Exception:
     SELF_BOT_ID = int(BOT_TOKEN.split(":")[0]) if ":" in BOT_TOKEN else 0
 
-mongo_client = MongoClient(MONGO_URI)
-db = mongo_client["marwad_cinema_db"]
-catalog_col = db["master_catalog"]
-delete_col = db["pending_deletes"]
+# ================= MULTI-MONGODB CLUSTER MANAGER =================
+MONGO_CLUSTERS = []
+for idx, uri in enumerate(MONGO_URI_LIST):
+    try:
+        cli = MongoClient(uri, serverSelectionTimeoutMS=8000)
+        d = cli["marwad_cinema_db"]
+        c_col = d["master_catalog"]
+        d_col = d["pending_deletes"]
+        c_col.create_index("item_key", unique=True)
+        c_col.create_index("pub_msg_id")
+        MONGO_CLUSTERS.append({"idx": idx + 1, "db": d, "catalog": c_col, "deletes": d_col})
+    except Exception as e:
+        print(f"Mongo Cluster {idx + 1} init warning: {e}")
 
-catalog_col.create_index("item_key", unique=True)
-catalog_col.create_index("pub_msg_id")
+
+def get_writable_cluster():
+    """450 MB bharne par ya error aane par automatically agle MongoDB cluster par switch karta hai"""
+    if not MONGO_CLUSTERS:
+        raise RuntimeError("Koi bhi MongoDB cluster connected nahi hai!")
+
+    for cl in MONGO_CLUSTERS:
+        try:
+            stats = cl["db"].command("dbStats")
+            used_mb = (stats.get("dataSize", 0) + stats.get("indexSize", 0)) / (1024 * 1024)
+            if used_mb < 450.0:
+                return cl
+        except Exception:
+            continue
+    return MONGO_CLUSTERS[-1]
+
+
+def db_find_one_all(query: dict):
+    for cl in MONGO_CLUSTERS:
+        try:
+            doc = cl["catalog"].find_one(query)
+            if doc:
+                return doc, cl
+        except Exception:
+            continue
+    return None, None
+
+
+def db_find_many_all(query: dict, sort_field: str = "updated_at", limit: int = 10):
+    merged = {}
+    for cl in MONGO_CLUSTERS:
+        try:
+            docs = list(cl["catalog"].find(query).sort(sort_field, -1).limit(limit))
+            for d in docs:
+                k = d.get("item_key") or str(d.get("_id"))
+                if k not in merged:
+                    merged[k] = d
+        except Exception:
+            continue
+    res = list(merged.values())
+    res.sort(key=lambda x: x.get(sort_field, 0), reverse=True)
+    return res[:limit]
+
+
+def db_upsert_catalog(item_key: str, doc_data: dict):
+    _, existing_cl = db_find_one_all({"item_key": item_key})
+    if existing_cl:
+        try:
+            existing_cl["catalog"].update_one({"item_key": item_key}, {"$set": doc_data}, upsert=True)
+            return
+        except Exception:
+            pass
+
+    target_cl = get_writable_cluster()
+    target_cl["catalog"].update_one({"item_key": item_key}, {"$set": doc_data}, upsert=True)
+# =================================================================
+
 
 PENDING_MOVIE_SCRAPE = {"url": "", "scraped": None, "ts": 0.0}
 PENDING_APK_POSTER = {"url": "", "bytes": None, "tg_file_id": "", "ts": 0.0}
@@ -74,7 +141,6 @@ def get_random_post_url_for_site(site_base: str) -> str:
         return random.choice(cached["urls"])
 
     found_urls = []
-    # 1. Blogger JSON Feed
     try:
         feed_url = f"{site_base.rstrip('/')}/feeds/posts/default?alt=json&max-results=25"
         r = requests.get(feed_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=6)
@@ -88,7 +154,6 @@ def get_random_post_url_for_site(site_base: str) -> str:
     except Exception:
         pass
 
-    # 2. Fallback: Homepage HTML se .html post links scrape karein
     if not found_urls:
         try:
             r = requests.get(site_base, headers={"User-Agent": "Mozilla/5.0"}, timeout=6)
@@ -109,23 +174,31 @@ def get_random_post_url_for_site(site_base: str) -> str:
     return site_base
 
 
-# ================= MASKED UNIQUE LINK & DYNAMIC ROUTING =================
+# ================= ULTRA-SHORT 5-CHAR MASKED LINK =================
+def to_base36(num: int) -> str:
+    chars = "0123456789abcdefghijklmnopqrstuvwxyz"
+    if num == 0:
+        return "0"
+    res = ""
+    while num > 0:
+        num, rem = divmod(num, 36)
+        res = chars[rem] + res
+    return res
+
+
 def encode_file_token(msg_id: int) -> str:
-    raw = f"{SECRET_SALT}:{msg_id}:{random.randint(100, 999)}".encode("utf-8")
-    key = SECRET_SALT.encode("utf-8")
-    xored = bytes([b ^ key[i % len(key)] for i, b in enumerate(raw)])
-    return base64.urlsafe_b64encode(xored).decode("utf-8").rstrip("=")
+    """Sirf 4-5 characters ka ultra-short unique code banata hai (e.g. k9x2a)"""
+    salt = random.randint(10, 99)
+    packed = (msg_id * 100 + salt) ^ TOKEN_XOR_KEY
+    return to_base36(packed)
 
 
 def decode_file_token(token: str):
     try:
-        padded = token + "=" * (-len(token) % 4)
-        xored = base64.urlsafe_b64decode(padded.encode("utf-8"))
-        key = SECRET_SALT.encode("utf-8")
-        raw = bytes([b ^ key[i % len(key)] for i, b in enumerate(xored)]).decode("utf-8")
-        parts = raw.split(":")
-        if len(parts) == 3 and parts[0] == SECRET_SALT:
-            return int(parts[1])
+        unpacked = int(token.lower(), 36) ^ TOKEN_XOR_KEY
+        msg_id = unpacked // 100
+        if msg_id > 0:
+            return msg_id
     except Exception:
         pass
     if token.isdigit():
@@ -141,7 +214,7 @@ def build_dynamic_download_link(private_msg_id: int, use_shortener: bool = True)
 @app.route("/d/<token>")
 def masked_redirect_router(token):
     chosen_site = random.choice(TRAFFIC_WEBSITES) if TRAFFIC_WEBSITES else "https://govtyojanamitra.blogspot.com/"
-    safe_token = re.sub(r"[^a-zA-Z0-9_\-]", "", token)
+    safe_token = re.sub(r"[^a-zA-Z0-9]", "", token)
     direct_post_url = get_random_post_url_for_site(chosen_site)
     sep = "&" if "?" in direct_post_url else "?"
     return redirect(f"{direct_post_url}{sep}m=1&v={safe_token}", code=302)
@@ -174,25 +247,18 @@ def get_browser_session(referer: str = ""):
 
 
 def extract_real_image_url(raw_url: str) -> tuple:
-    """
-    Sirf asli image URLs (ya Google image URLs) ko True return karta hai.
-    Normal movie webpages ke liye False return karega!
-    """
     parsed = urllib.parse.urlparse(raw_url)
     host = parsed.netloc.lower()
     path = parsed.path.lower()
     qs = urllib.parse.parse_qs(parsed.query)
 
-    # 1. Google /imgres?imgurl=... link unwrap
     if "google." in host and "imgurl" in qs:
         real_img = urllib.parse.unquote(qs["imgurl"][0])
         return real_img, True, False
 
-    # 2. Google Search Page URL (google.com/search?...&udm=2)
     if "google." in host and "/search" in path:
         return raw_url, False, True
 
-    # 3. Short Google image link (images.app.goo.gl / share.google)
     if "goo.gl" in host or "share.google" in host or "gstatic.com" in host or "googleusercontent.com" in host:
         try:
             session = get_browser_session()
@@ -212,7 +278,6 @@ def extract_real_image_url(raw_url: str) -> tuple:
             pass
         return raw_url, True, False
 
-    # 4. Direct image extension or dedicated image-hosting domains
     if any(path.endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".webp", ".gif")):
         return raw_url, True, False
     if any(h in host for h in ("i.ibb.co", "postimg.cc", "telegra.ph", "imgur.com", "media-amazon.com", "play-lh.googleusercontent.com")):
@@ -222,7 +287,6 @@ def extract_real_image_url(raw_url: str) -> tuple:
 
 
 def download_image_bytes(img_url: str):
-    """Strict image downloader: sirf tabhi bytes return karega jab Content-Type asli image/ ho"""
     try:
         session = get_browser_session(referer=img_url)
         r = session.get(img_url, timeout=15)
@@ -351,7 +415,6 @@ def scrape_only_given_url(page_url: str) -> dict:
         page_h1 = h1_tag.get_text(" ", strip=True) if h1_tag else ""
 
         poster_url = ""
-        # 1. Meta tags (og:image / twitter:image / image_src)
         for prop in [("property", "og:image"), ("name", "twitter:image"), ("property", "og:image:secure_url")]:
             meta_img = soup.find("meta", attrs={prop[0]: prop[1]})
             if meta_img and meta_img.get("content"):
@@ -367,7 +430,6 @@ def scrape_only_given_url(page_url: str) -> dict:
                 if cand.startswith("http"):
                     poster_url = cand
 
-        # 2. Content area images (article / entry-content / post-body)
         if not poster_url:
             content_box = soup.find(["article", "main"]) or soup.find("div", class_=re.compile(r"(entry-content|post-body|movie|content|single)", re.I)) or soup
             for img in content_box.find_all("img"):
@@ -543,19 +605,20 @@ def parse_uploaded_movie_info(message) -> dict:
 
 
 def find_existing_movie(info: dict):
-    doc = catalog_col.find_one({"item_key": info["movie_key"]})
+    doc, cl = db_find_one_all({"item_key": info["movie_key"]})
     if doc:
-        return doc
+        return doc, cl
 
     cutoff = time.time() - (48 * 3600)
-    recent_docs = list(catalog_col.find({"type": "movie", "updated_at": {"$gte": cutoff}}).sort("updated_at", -1).limit(15))
+    recent_docs = db_find_many_all({"type": "movie", "updated_at": {"$gte": cutoff}}, "updated_at", 15)
     for item in recent_docs:
         if item.get("season_tag", "") != info["season_tag"]:
             continue
         sc = compute_match_score(info["clean_title"], item.get("title", ""), info["year"])
         if sc >= 70:
-            return item
-    return None
+            _, found_cl = db_find_one_all({"item_key": item["item_key"]})
+            return item, found_cl
+    return None, None
 
 
 def render_movie_caption(movie_doc: dict, use_shortener: bool = True) -> str:
@@ -623,7 +686,7 @@ def render_movie_caption(movie_doc: dict, use_shortener: bool = True) -> str:
 
 @app.route("/")
 def health_check():
-    return "MarwadGraphics Direct-Post & Dual-Channel Bot is Live!", 200
+    return f"MarwadGraphics Multi-DB ({len(MONGO_CLUSTERS)} Clusters) & Short-Mask Bot is Live!", 200
 
 
 def is_user_subscribed(user_id):
@@ -641,15 +704,19 @@ def persistent_delete_worker():
     while True:
         try:
             now = time.time()
-            expired_tasks = list(delete_col.find({"delete_at": {"$lte": now}}))
-            for task in expired_tasks:
-                chat_id = task["chat_id"]
-                for m_id in task.get("message_ids", []):
-                    try:
-                        bot.delete_message(chat_id, m_id)
-                    except Exception:
-                        pass
-                delete_col.delete_one({"_id": task["_id"]})
+            for cl in MONGO_CLUSTERS:
+                try:
+                    expired_tasks = list(cl["deletes"].find({"delete_at": {"$lte": now}}))
+                    for task in expired_tasks:
+                        chat_id = task["chat_id"]
+                        for m_id in task.get("message_ids", []):
+                            try:
+                                bot.delete_message(chat_id, m_id)
+                            except Exception:
+                                pass
+                        cl["deletes"].delete_one({"_id": task["_id"]})
+                except Exception:
+                    pass
         except Exception:
             pass
         time.sleep(60)
@@ -681,7 +748,8 @@ def deliver_movie_file(chat_id, token_param):
             "_यह फाइल 6 घंटे में अपने आप डिलीट हो जाएगी, कृपया जल्दी डाउनलोड या सेव कर लें।_",
             parse_mode="Markdown"
         )
-        delete_col.insert_one({
+        target_cl = get_writable_cluster()
+        target_cl["deletes"].insert_one({
             "chat_id": chat_id,
             "message_ids": [sent_file.message_id, warn_msg.message_id],
             "delete_at": time.time() + AUTO_DELETE_SECONDS
@@ -720,7 +788,7 @@ def is_valid_private_upload(m):
     return True
 
 
-# 1A. PRIVATE GROUP URL HANDLER (Image URL -> APK Poster | Webpage URL -> Movie Scraper)
+# 1A. PRIVATE GROUP URL HANDLER
 @bot.message_handler(
     func=lambda m: is_valid_private_upload(m) and bool(m.text) and "http" in m.text.lower(),
     content_types=["text"]
@@ -746,7 +814,6 @@ def on_private_group_link_message(message):
         )
         return
 
-    # Sirf tabhi APK Poster mane jab URL asli image link ho!
     if is_img:
         img_bytes = download_image_bytes(real_url)
         PENDING_APK_POSTER["url"] = real_url
@@ -762,7 +829,6 @@ def on_private_group_link_message(message):
         )
         return
 
-    # Baaki sabhi URLs ko Movie/WebSeries page samajh kar scrape karein
     status_msg = bot.send_message(
         ADMIN_ID,
         f"⏳ **Scraping Movie Page Details & Poster...**\n`{raw_link}`",
@@ -949,7 +1015,7 @@ def on_private_group_upload(message):
 
             apk_doc["pub_msg_id"] = posted_msg.message_id
             apk_doc["poster_file_id"] = saved_tg_photo_id
-            catalog_col.update_one({"item_key": apk_doc["item_key"]}, {"$set": apk_doc}, upsert=True)
+            db_upsert_catalog(apk_doc["item_key"], apk_doc)
 
             bot.send_message(
                 ADMIN_ID,
@@ -973,7 +1039,7 @@ def on_private_group_upload(message):
             "rank": info["sort_rank"]
         }
 
-        existing_movie = find_existing_movie(info)
+        existing_movie, existing_cl = find_existing_movie(info)
 
         if existing_movie and existing_movie.get("pub_msg_id"):
             qualities = existing_movie.get("qualities", {})
@@ -1007,7 +1073,7 @@ def on_private_group_upload(message):
                 bot.send_message(ADMIN_ID, f"⚠️ Post Edit Error: {edit_err}")
 
             if edited_ok:
-                catalog_col.update_one(
+                existing_cl["catalog"].update_one(
                     {"_id": existing_movie["_id"]},
                     {"$set": {"qualities": qualities, "updated_at": time.time()}}
                 )
@@ -1110,7 +1176,7 @@ def on_private_group_upload(message):
 
         movie_doc["pub_msg_id"] = posted_msg.message_id
         movie_doc["poster_file_id"] = saved_tg_photo_id
-        catalog_col.update_one({"item_key": info["movie_key"]}, {"$set": movie_doc}, upsert=True)
+        db_upsert_catalog(info["movie_key"], movie_doc)
 
         bot.send_message(
             ADMIN_ID,
@@ -1154,15 +1220,22 @@ def on_restore_channel(message):
     elif target_type == "apks":
         query_filter = {"type": "apk"}
 
-    items = list(catalog_col.find(query_filter).sort("_id", 1))
-    if not items:
+    all_entries = []
+    for cl in MONGO_CLUSTERS:
+        try:
+            for d in cl["catalog"].find(query_filter).sort("_id", 1):
+                all_entries.append((d, cl))
+        except Exception:
+            pass
+
+    if not all_entries:
         bot.reply_to(message, "⚠️ Database me restore karne ke liye koi post nahi mili.")
         return
 
-    status = bot.reply_to(message, f"🔄 **Restoring {len(items)} posts...** Kripya intezar karein.")
+    status = bot.reply_to(message, f"🔄 **Restoring {len(all_entries)} posts...** Kripya intezar karein.")
 
     success_count = 0
-    for doc in items:
+    for doc, cl in all_entries:
         try:
             if doc.get("type") == "apk":
                 if not APK_PUBLIC_CHANNEL_ID:
@@ -1184,7 +1257,7 @@ def on_restore_channel(message):
             if not new_msg:
                 new_msg = bot.send_message(chat_id=target_ch, text=caption_html, parse_mode="HTML", disable_web_page_preview=True)
 
-            catalog_col.update_one({"_id": doc["_id"]}, {"$set": {"pub_msg_id": new_msg.message_id}})
+            cl["catalog"].update_one({"_id": doc["_id"]}, {"$set": {"pub_msg_id": new_msg.message_id}})
             success_count += 1
             time.sleep(3)
         except Exception:
@@ -1193,7 +1266,7 @@ def on_restore_channel(message):
     bot.edit_message_text(
         chat_id=message.chat.id,
         message_id=status.message_id,
-        text=f"✅ **Channel Restore Complete!**\nTotal Restored Posts: **{success_count}/{len(items)}**",
+        text=f"✅ **Channel Restore Complete!**\nTotal Restored Posts: **{success_count}/{len(all_entries)}**",
         parse_mode="Markdown"
     )
 
@@ -1260,7 +1333,7 @@ def send_catalog_item_to_user(chat_id: int, doc: dict):
 @bot.callback_query_handler(func=lambda call: call.data.startswith("cat_"))
 def on_catalog_button_click(call):
     item_key = call.data.replace("cat_", "", 1)
-    doc = catalog_col.find_one({"item_key": item_key})
+    doc, _ = db_find_one_all({"item_key": item_key})
     if not doc:
         bot.answer_callback_query(call.id, "❌ Item not found.", show_alert=True)
         return
@@ -1288,7 +1361,7 @@ def on_user_search(message):
         keywords = [query]
 
     mongo_filter = {"$and": [{"search_text": {"$regex": re.escape(kw), "$options": "i"}} for kw in keywords]}
-    matches = list(catalog_col.find(mongo_filter).sort("updated_at", -1).limit(6))
+    matches = db_find_many_all(mongo_filter, "updated_at", 6)
 
     if not matches:
         markup = InlineKeyboardMarkup(row_width=1)

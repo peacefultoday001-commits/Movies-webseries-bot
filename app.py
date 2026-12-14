@@ -8,7 +8,7 @@ import threading
 import urllib.parse
 import requests
 from bs4 import BeautifulSoup
-from flask import Flask
+from flask import Flask, redirect
 from pymongo import MongoClient
 import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
@@ -16,7 +16,13 @@ from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 # ================= RENDER ENVIRONMENT VARIABLES =================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 MONGO_URI = os.environ.get("MONGO_URI", "").strip()
+
+# Movies aur APKs dono ke liye alag-alag How to Download Tutorial Video Links
 HOW_TO_DOWNLOAD_LINK = os.environ.get("HOW_TO_DOWNLOAD_LINK", "https://t.me/NewHindiMovies_WebSeries26").strip()
+APK_HOW_TO_DOWNLOAD_LINK = os.environ.get("APK_HOW_TO_DOWNLOAD_LINK", HOW_TO_DOWNLOAD_LINK).strip()
+
+# Apne Render app ka URL (ya koi custom short domain jo Render par pointed ho)
+MASK_BASE_URL = os.environ.get("MASK_BASE_URL", "https://movies-webseries-bot.onrender.com").strip().rstrip("/")
 
 # Comma-separated active websites for dynamic real-time traffic rotation
 TRAFFIC_WEBSITES_RAW = os.environ.get("TRAFFIC_WEBSITES", "https://govtyojnamitar.blogspot.com/").strip()
@@ -34,7 +40,7 @@ PUBLIC_CHANNEL_USERNAME = os.environ.get("PUBLIC_CHANNEL_USERNAME", "@NewHindiMo
 BACKUP_CHANNEL_USERNAME = os.environ.get("BACKUP_CHANNEL_USERNAME", "@backup_channel26").strip()
 
 # Channel 2: Premium APKs Channel
-APK_PUBLIC_CHANNEL_ID = int(os.environ.get("APK_PUBLIC_CHANNEL_ID", "-1005789161578"))
+APK_PUBLIC_CHANNEL_ID = int(os.environ.get("APK_PUBLIC_CHANNEL_ID", "0"))
 APK_PUBLIC_CHANNEL_LINK = os.environ.get("APK_PUBLIC_CHANNEL_LINK", "https://t.me/premium_apk_files").strip()
 APK_PUBLIC_CHANNEL_USERNAME = os.environ.get("APK_PUBLIC_CHANNEL_USERNAME", "@premium_apk_files").strip()
 
@@ -50,7 +56,6 @@ try:
 except Exception:
     SELF_BOT_ID = int(BOT_TOKEN.split(":")[0]) if ":" in BOT_TOKEN else 0
 
-# MongoDB Connection (Lightweight Master Catalog)
 mongo_client = MongoClient(MONGO_URI)
 db = mongo_client["marwad_cinema_db"]
 catalog_col = db["master_catalog"]
@@ -63,7 +68,7 @@ PENDING_MOVIE_SCRAPE = {"url": "", "scraped": None, "ts": 0.0}
 PENDING_APK_POSTER = {"url": "", "bytes": None, "tg_file_id": "", "ts": 0.0}
 
 
-# ================= DYNAMIC LINK & TOKEN GENERATOR =================
+# ================= MASKED UNIQUE LINK & DYNAMIC ROUTING =================
 def encode_file_token(msg_id: int) -> str:
     raw = f"{SECRET_SALT}:{msg_id}:{random.randint(100, 999)}".encode("utf-8")
     key = SECRET_SALT.encode("utf-8")
@@ -87,46 +92,16 @@ def decode_file_token(token: str):
     return None
 
 
-def mask_url_with_shortener(long_url: str) -> str:
-    """India-friendly link masking (TinyURL primary, Clck.ru backup — no is.gd DNS block)"""
-    encoded_url = urllib.parse.quote(long_url, safe="")
-
-    # 1. TinyURL
-    try:
-        resp = requests.get(
-            f"https://tinyurl.com/api-create.php?url={encoded_url}",
-            headers={"User-Agent": "Mozilla/5.0"},
-            timeout=8
-        )
-        short = resp.text.strip()
-        if short.startswith("http"):
-            return short
-    except Exception:
-        pass
-
-    # 2. Clck.ru
-    try:
-        resp = requests.get(
-            f"https://clck.ru/--?url={encoded_url}",
-            headers={"User-Agent": "Mozilla/5.0"},
-            timeout=8
-        )
-        short = resp.text.strip()
-        if short.startswith("http"):
-            return short
-    except Exception:
-        pass
-
-    return long_url
-
-
 def build_dynamic_download_link(private_msg_id: int, use_shortener: bool = True) -> str:
-    chosen_site = random.choice(TRAFFIC_WEBSITES) if TRAFFIC_WEBSITES else "https://govtyojnamitar.blogspot.com/"
     token = encode_file_token(private_msg_id)
-    full_url = f"{chosen_site}?v={token}"
-    if use_shortener:
-        return mask_url_with_shortener(full_url)
-    return full_url
+    return f"{MASK_BASE_URL}/d/{token}"
+
+
+@app.route("/d/<token>")
+def masked_redirect_router(token):
+    chosen_site = random.choice(TRAFFIC_WEBSITES) if TRAFFIC_WEBSITES else "https://govtyojnamitar.blogspot.com/"
+    safe_token = re.sub(r"[^a-zA-Z0-9_\-]", "", token)
+    return redirect(f"{chosen_site}#v={safe_token}", code=302)
 
 
 # ================= HELPER FUNCTIONS & GOOGLE IMAGE UNWRAPPER =================
@@ -156,25 +131,18 @@ def get_browser_session(referer: str = ""):
 
 
 def extract_real_image_url(raw_url: str) -> tuple:
-    """
-    Google Images ke direct ya search URLs ko pehchanta hai.
-    Returns (real_url, is_image_link, is_google_search_page)
-    """
     parsed = urllib.parse.urlparse(raw_url)
     host = parsed.netloc.lower()
     path = parsed.path.lower()
     qs = urllib.parse.parse_qs(parsed.query)
 
-    # 1. Google /imgres?imgurl=... link unwrap
     if "google." in host and "imgurl" in qs:
         real_img = urllib.parse.unquote(qs["imgurl"][0])
         return real_img, True, False
 
-    # 2. Google Search Page URL (google.com/search?...&udm=2)
     if "google." in host and "/search" in path:
         return raw_url, False, True
 
-    # 3. Short Google image link (images.app.goo.gl / share.google)
     if "goo.gl" in host or "share.google" in host or "gstatic.com" in host or "googleusercontent.com" in host:
         try:
             session = get_browser_session()
@@ -194,7 +162,6 @@ def extract_real_image_url(raw_url: str) -> tuple:
             pass
         return raw_url, True, False
 
-    # 4. Direct image extension or known image hosts
     if any(path.endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".webp", ".gif")):
         return raw_url, True, False
     if any(h in host for h in ("i.ibb.co", "postimg.cc", "telegra.ph", "imgur.com", "media-amazon.com", "play-lh.googleusercontent.com")):
@@ -215,15 +182,13 @@ def download_image_bytes(img_url: str):
     return None
 
 
-# ================= APK CAPTION SANITIZER & RENDERER =================
+# ================= APK CAPTION SANITIZER & EXACT RENDERER =================
 def clean_apk_caption(raw_caption: str, fallback_filename: str) -> str:
     if not raw_caption or not raw_caption.strip():
         clean_name = re.sub(r"\.apk$", "", fallback_filename, flags=re.I).replace("_", " ").replace(".", " ").strip()
-        return f"📱 {clean_name} [Premium Unlocked]"
+        return f"📱 {clean_name} [Premium]"
 
-    # Remove non-English regional scripts (Bengali, etc.)
     text = re.sub(r"[\u0980-\u09FF\u0A00-\u0D7F]+", "", raw_caption)
-    # Remove all URLs and @mentions
     text = re.sub(r"https?://[^\s]+", "", text)
     text = re.sub(r"t\.me/[^\s]+", "", text, flags=re.I)
     text = re.sub(r"@[a-zA-Z0-9_]+", "", text)
@@ -256,7 +221,7 @@ def clean_apk_caption(raw_caption: str, fallback_filename: str) -> str:
     body_text = "\n".join(final_lines).strip()
     if not body_text:
         clean_name = re.sub(r"\.apk$", "", fallback_filename, flags=re.I).replace("_", " ").strip()
-        body_text = f"📱 {clean_name} [Premium Unlocked]"
+        body_text = f"📱 {clean_name} [Premium]"
 
     return body_text
 
@@ -267,20 +232,21 @@ def render_apk_caption(doc: dict, use_shortener: bool = True) -> str:
     file_msg_id = doc["file_id"]
     fresh_link = build_dynamic_download_link(file_msg_id, use_shortener=use_shortener)
 
-    guide_url = html_escape(HOW_TO_DOWNLOAD_LINK if HOW_TO_DOWNLOAD_LINK else PUBLIC_CHANNEL_LINK)
+    apk_guide_url = html_escape(APK_HOW_TO_DOWNLOAD_LINK if APK_HOW_TO_DOWNLOAD_LINK else APK_PUBLIC_CHANNEL_LINK)
     apk_ch_url = html_escape(APK_PUBLIC_CHANNEL_LINK)
     backup_ch_url = html_escape(BACKUP_CHANNEL_LINK)
 
     return (
         f"{body_html}\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"📦 <b>App Size:</b> {size_str}  |  🛡️ <b>100% Safe &amp; Tested</b>\n\n"
+        f"📦 <b>App Size:</b> {size_str}\n"
+        f"🛡️ <b>100% Safe &amp; Tested</b>\n\n"
         f"🚀 <b>DIRECT TELEGRAM APK FILE</b>\n"
-        f"👇 <b>Tap Below to Download Now</b> 👇\n"
-        f"👉 <a href=\"{html_escape(fresh_link)}\"><b>⚡ DOWNLOAD NOW [FAST SERVER] ⚡</b></a>\n"
+        f"👇 <b>Tap Below to Download Now</b>\n\n"
+        f"👉 <a href=\"{html_escape(fresh_link)}\"><b>DOWNLOAD NOW</b></a>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
         f"🎥 <b>How to Download (वीडियो देखें):</b>\n"
-        f"👇 <a href=\"{guide_url}\"><b>Click here for Watch Tutorial Video</b></a>\n\n"
+        f"👇 <a href=\"{apk_guide_url}\"><b>Click here for Watch Tutorial Video</b></a>\n\n"
         f"📢 <b>Main APK Channel:</b>👇\n"
         f"<a href=\"{apk_ch_url}\"><b>{html_escape(APK_PUBLIC_CHANNEL_USERNAME)}</b></a>\n\n"
         f"🛡️ <b>Backup Channel:</b>👇\n"
@@ -594,7 +560,7 @@ def render_movie_caption(movie_doc: dict, use_shortener: bool = True) -> str:
 
 @app.route("/")
 def health_check():
-    return "MarwadGraphics Dynamic-Routing & Disaster-Recovery Bot is Live!", 200
+    return "MarwadGraphics Clean-Masked & Dual-Channel Bot is Live!", 200
 
 
 def is_user_subscribed(user_id):
@@ -691,7 +657,7 @@ def is_valid_private_upload(m):
     return True
 
 
-# 1A. PRIVATE GROUP URL HANDLER (Google Image URL / Direct Image URL vs Movie Page URL)
+# 1A. PRIVATE GROUP URL HANDLER
 @bot.message_handler(
     func=lambda m: is_valid_private_upload(m) and bool(m.text) and "http" in m.text.lower(),
     content_types=["text"]
@@ -772,7 +738,7 @@ def on_private_group_link_message(message):
     )
 
 
-# 1B. PRIVATE GROUP PHOTO HANDLER (Direct gallery photo for APK poster)
+# 1B. PRIVATE GROUP PHOTO HANDLER
 @bot.message_handler(
     func=is_valid_private_upload,
     content_types=["photo"]
@@ -800,7 +766,7 @@ def on_private_group_photo_poster(message):
         pass
 
 
-# 1C. PRIVATE GROUP UPLOAD HANDLER (APK & Movies)
+# 1C. PRIVATE GROUP UPLOAD HANDLER
 @bot.message_handler(
     func=is_valid_private_upload,
     content_types=["video", "document", "audio"]
@@ -823,7 +789,6 @@ def on_private_group_upload(message):
             message.document and (message.document.mime_type or "").lower() == "application/vnd.android.package-archive"
         )
 
-        # Clean copy in Private Group (caption removed)
         clean_msg = bot.copy_message(
             chat_id=PRIVATE_GROUP_ID,
             from_chat_id=PRIVATE_GROUP_ID,

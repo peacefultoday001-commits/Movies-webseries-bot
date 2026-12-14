@@ -17,14 +17,11 @@ from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 MONGO_URI = os.environ.get("MONGO_URI", "").strip()
 
-# Movies aur APKs dono ke liye alag-alag How to Download Tutorial Video Links
 HOW_TO_DOWNLOAD_LINK = os.environ.get("HOW_TO_DOWNLOAD_LINK", "https://t.me/NewHindiMovies_WebSeries26").strip()
 APK_HOW_TO_DOWNLOAD_LINK = os.environ.get("APK_HOW_TO_DOWNLOAD_LINK", HOW_TO_DOWNLOAD_LINK).strip()
 
-# Apne Render app ka URL (ya koi custom short domain jo Render par pointed ho)
 MASK_BASE_URL = os.environ.get("MASK_BASE_URL", "https://movies-webseries-bot.onrender.com").strip().rstrip("/")
 
-# Comma-separated active websites for dynamic real-time traffic rotation
 TRAFFIC_WEBSITES_RAW = os.environ.get("TRAFFIC_WEBSITES", "https://govtyojnamitar.blogspot.com/").strip()
 TRAFFIC_WEBSITES = [u.strip().rstrip("/") + "/" for u in TRAFFIC_WEBSITES_RAW.split(",") if u.strip()]
 
@@ -66,6 +63,51 @@ catalog_col.create_index("pub_msg_id")
 
 PENDING_MOVIE_SCRAPE = {"url": "", "scraped": None, "ts": 0.0}
 PENDING_APK_POSTER = {"url": "", "bytes": None, "tg_file_id": "", "ts": 0.0}
+POST_URL_CACHE = {}  # {site_base: {"urls": [...], "ts": 0.0}}
+
+
+# ================= DIRECT POST URL FETCHER (ZERO HOMEPAGE) =================
+def get_random_post_url_for_site(site_base: str) -> str:
+    """Website ke Blogger feed/sitemap se direct post ka .html link nikalta hai taaki homepage na khule"""
+    now = time.time()
+    cached = POST_URL_CACHE.get(site_base)
+    if cached and cached["urls"] and (now - cached["ts"]) < 1800:
+        return random.choice(cached["urls"])
+
+    found_urls = []
+    # 1. Blogger JSON Feed (sabse fast aur reliable)
+    try:
+        feed_url = f"{site_base.rstrip('/')}/feeds/posts/default?alt=json&max-results=25"
+        r = requests.get(feed_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=6)
+        if r.status_code == 200:
+            data = r.json()
+            entries = data.get("feed", {}).get("entry", [])
+            for ent in entries:
+                for lnk in ent.get("link", []):
+                    if lnk.get("rel") == "alternate" and lnk.get("href"):
+                        found_urls.append(lnk["href"].split("?")[0])
+    except Exception:
+        pass
+
+    # 2. Fallback: Homepage HTML se .html post links scrape karein
+    if not found_urls:
+        try:
+            r = requests.get(site_base, headers={"User-Agent": "Mozilla/5.0"}, timeout=6)
+            if r.status_code == 200:
+                soup = BeautifulSoup(r.text, "html.parser")
+                for a in soup.find_all("a", href=True):
+                    h = urllib.parse.urljoin(site_base, a["href"]).split("?")[0].split("#")[0]
+                    if h.startswith(site_base.rstrip("/")) and h.endswith(".html") and "/search" not in h:
+                        if h not in found_urls:
+                            found_urls.append(h)
+        except Exception:
+            pass
+
+    if found_urls:
+        POST_URL_CACHE[site_base] = {"urls": found_urls, "ts": now}
+        return random.choice(found_urls)
+
+    return site_base
 
 
 # ================= MASKED UNIQUE LINK & DYNAMIC ROUTING =================
@@ -101,7 +143,9 @@ def build_dynamic_download_link(private_msg_id: int, use_shortener: bool = True)
 def masked_redirect_router(token):
     chosen_site = random.choice(TRAFFIC_WEBSITES) if TRAFFIC_WEBSITES else "https://govtyojnamitar.blogspot.com/"
     safe_token = re.sub(r"[^a-zA-Z0-9_\-]", "", token)
-    return redirect(f"{chosen_site}#v={safe_token}", code=302)
+    direct_post_url = get_random_post_url_for_site(chosen_site)
+    sep = "&" if "?" in direct_post_url else "?"
+    return redirect(f"{direct_post_url}{sep}m=1&v={safe_token}", code=302)
 
 
 # ================= HELPER FUNCTIONS & GOOGLE IMAGE UNWRAPPER =================
@@ -560,7 +604,7 @@ def render_movie_caption(movie_doc: dict, use_shortener: bool = True) -> str:
 
 @app.route("/")
 def health_check():
-    return "MarwadGraphics Clean-Masked & Dual-Channel Bot is Live!", 200
+    return "MarwadGraphics Direct-Post & Dual-Channel Bot is Live!", 200
 
 
 def is_user_subscribed(user_id):

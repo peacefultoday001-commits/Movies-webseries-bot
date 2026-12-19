@@ -128,10 +128,39 @@ def db_upsert_catalog(item_key: str, doc_data: dict):
 # =================================================================
 
 
+UPLOAD_LOCK = threading.Lock()
 PENDING_MOVIE_SCRAPE = {"url": "", "scraped": None, "ts": 0.0}
-ACTIVE_MOVIE_STATE = {"item_key": "", "ts": 0.0}  # <-- Strict active post lock
+ACTIVE_MOVIE_STATE = {"item_key": "", "ts": 0.0}
 PENDING_APK_POSTER = {"url": "", "bytes": None, "tg_file_id": "", "ts": 0.0}
 POST_URL_CACHE = {}
+
+
+def set_active_movie_lock(item_key: str):
+    ACTIVE_MOVIE_STATE["item_key"] = item_key
+    ACTIVE_MOVIE_STATE["ts"] = time.time()
+    try:
+        cl = get_writable_cluster()
+        cl["db"]["bot_state"].update_one(
+            {"_id": "active_movie_lock"},
+            {"$set": {"item_key": item_key, "ts": time.time()}},
+            upsert=True
+        )
+    except Exception:
+        pass
+
+
+def get_active_movie_lock() -> str:
+    if ACTIVE_MOVIE_STATE.get("item_key"):
+        return ACTIVE_MOVIE_STATE["item_key"]
+    for cl in MONGO_CLUSTERS:
+        try:
+            st = cl["db"]["bot_state"].find_one({"_id": "active_movie_lock"})
+            if st and st.get("item_key"):
+                ACTIVE_MOVIE_STATE["item_key"] = st["item_key"]
+                return st["item_key"]
+        except Exception:
+            continue
+    return ""
 
 
 # ================= DIRECT POST URL FETCHER (ZERO HOMEPAGE) =================
@@ -337,7 +366,7 @@ def clean_apk_caption(raw_caption: str, fallback_filename: str) -> str:
 
     body_text = "\n".join(final_lines).strip()
     if not body_text:
-        clean_name = re.sub(r"\.apk$", "", fallback_filename, flags=re.I).replace("_", " ").strip()
+        clean_name = re.sub(r"\.apk$", "", fallback_filename, flags=re.I).replace("_", " ").replace(".", " ").strip()
         body_text = f"📱 {clean_name} [Premium]"
 
     return body_text
@@ -515,7 +544,7 @@ def scrape_only_given_url(page_url: str) -> dict:
         return {"ok": False, "error": str(e)}
 
 
-# ================= SMART UNLIMITED QUALITY PARSER (FILENAME + CAPTION) =================
+# ================= SMART UNLIMITED QUALITY PARSER (MOVIES + WEB SERIES) =================
 QUALITY_ORDER = {
     "144p": 1, "240p": 2, "360p": 3, "420p": 4, "480p": 5,
     "540p": 6, "576p": 7, "720p": 8, "1080p": 9, "1440p": 10,
@@ -526,14 +555,22 @@ STOPWORDS = {"the", "a", "an", "of", "in", "on", "at", "to", "for", "and", "or",
 
 def extract_quality_from_text(text: str) -> tuple:
     """
-    File name ya caption se koi bhi quality detect karta hai:
-    144p, 240p, 360p, 420p HEVC, 480p, 720p HD, 1080p HD, 2160p, 4K, WEB-DL, etc.
+    File name ya caption se exact quality detect karta hai:
+    e.g. 'HD 1080p' -> '1080p HD', 'HEVC 720p' -> '720p HEVC', 'HEVC 480p' -> '480p HEVC', '{720p-HD}' -> '720p HD'
     """
     if not text:
         return "HD", 13
 
-    res_match = re.search(r"(?:^|\b|[^a-zA-Z0-9])(144|240|360|420|480|540|576|720|1080|1440|2160)p?(?:HD|hd)?(?:\b|[^a-zA-Z0-9]|$)|\b(4K|UHD)\b", text, flags=re.I)
-    extra_match = re.search(r"\b(HEVC|x265|x264|10Bit|WEB-DL|WEBRip|HDRip|BluRay|BDRip|HDTC|HDCam|CamRip|PreDVD|HQ-HDTC|HQ)\b", text, flags=re.I)
+    res_match = re.search(
+        r"(?:^|\b|[^a-zA-Z0-9])(144|240|360|420|480|540|576|720|1080|1440|2160)p?(?:HD|hd)?(?:\b|[^a-zA-Z0-9]|$)|\b(4K|UHD)\b",
+        text,
+        flags=re.I
+    )
+    extra_match = re.search(
+        r"\b(HEVC|x265|x264|10Bit|WEB-DL|WEBRip|HDRip|BluRay|BDRip|HDTC|HDCam|CamRip|PreDVD|HQ-HDTC|HQ|HD)\b",
+        text,
+        flags=re.I
+    )
 
     base_q = ""
     rank = 13
@@ -623,10 +660,31 @@ def parse_uploaded_movie_info(message) -> dict:
     year = year_match.group(1) if year_match else "2026"
 
     season_match = re.search(r"\b(?:S|Season\s*)0?(\d{1,2})\b", combined_for_quality, flags=re.IGNORECASE)
-    ep_match = re.search(r"\b(?:E|Ep|Episode\s*)0?(\d{1,3})\b", combined_for_quality, flags=re.IGNORECASE)
-
     season_tag = f"Season {season_match.group(1)}" if season_match else ""
-    ep_tag = f"Ep {ep_match.group(1)}" if ep_match else ""
+
+    # Web Series Parts & Episode Ranges: Part-01 (Ep.01-05), Ep.01-05, Part-01, Ep 1
+    part_match = re.search(r"\b(?:Part|Pt)[\s._-]*0?(\d{1,2})\b", combined_for_quality, flags=re.I)
+    ep_range_match = re.search(r"\b(?:Ep|Episode|E)[\s._-]*0?(\d{1,3})\s*[-to]+\s*0?(\d{1,3})\b", combined_for_quality, flags=re.I)
+    ep_match = re.search(r"\b(?:E|Ep|Episode)[\s._-]*0?(\d{1,3})\b", combined_for_quality, flags=re.I)
+
+    ep_tag = ""
+    part_rank = 0
+    if part_match and ep_range_match:
+        p_num = int(part_match.group(1))
+        ep_tag = f"Part-{p_num:02d} (Ep.{int(ep_range_match.group(1)):02d}-{int(ep_range_match.group(2)):02d})"
+        part_rank = p_num * 100
+    elif ep_range_match:
+        e1, e2 = int(ep_range_match.group(1)), int(ep_range_match.group(2))
+        ep_tag = f"Ep.{e1:02d}-{e2:02d}"
+        part_rank = e1 * 20
+    elif part_match:
+        p_num = int(part_match.group(1))
+        ep_tag = f"Part-{p_num:02d}"
+        part_rank = p_num * 100
+    elif ep_match:
+        e1 = int(ep_match.group(1))
+        ep_tag = f"Ep {e1}"
+        part_rank = e1 * 20
 
     quality_label, q_rank = extract_quality_from_text(combined_for_quality)
 
@@ -634,7 +692,7 @@ def parse_uploaded_movie_info(message) -> dict:
     file_audio = " + ".join(dict.fromkeys([l.title() for l in langs]))
 
     clean_title = re.split(
-        r"\b(19\d{2}|20\d{2}|S\d{1,2}|Season|E\d{1,2}|Episode|144p|240p|360p|420p|480p|540p|720p|1080p|2160p|4K|WEB-DL|HDRip|BluRay|HEVC|x264|x265|Hindi|Dual|ESubs|Bollywood)\b",
+        r"\b(19\d{2}|20\d{2}|S\d{1,2}|Season|Part|E\d{1,2}|Episode|144p|240p|360p|420p|480p|540p|720p|1080p|2160p|4K|WEB-DL|HDRip|BluRay|HEVC|x264|x265|Hindi|Dual|ESubs|Bollywood)\b",
         spaced,
         maxsplit=1,
         flags=re.IGNORECASE
@@ -649,7 +707,7 @@ def parse_uploaded_movie_info(message) -> dict:
     size_str = format_bytes(size_bytes)
     if ep_tag:
         option_label = f"{ep_tag} • {quality_label}"
-        sort_rank = (int(ep_match.group(1)) * 20) + q_rank
+        sort_rank = part_rank + q_rank
     else:
         option_label = quality_label
         sort_rank = q_rank
@@ -933,8 +991,7 @@ def on_private_group_link_message(message):
     PENDING_MOVIE_SCRAPE["url"] = raw_link
     PENDING_MOVIE_SCRAPE["scraped"] = scraped
     PENDING_MOVIE_SCRAPE["ts"] = time.time()
-    ACTIVE_MOVIE_STATE["item_key"] = ""  # <-- Naya link aate hi purana lock tootega aur nayi post banegi
-    ACTIVE_MOVIE_STATE["ts"] = 0.0
+    set_active_movie_lock("")  # <-- Naya link aate hi purana lock tootega aur nayi post banegi
 
     poster_ok = "Yes ✅" if (scraped.get("poster_bytes") or scraped.get("poster_url")) else "No ⚠️"
     story_ok = "Yes ✅" if scraped.get("description") else "No ⚠️"
@@ -946,7 +1003,7 @@ def on_private_group_link_message(message):
             f"✅ **Movie Link Scraped & Ready!**\n\n"
             f"🎬 **Title:** `{scraped.get('site_name') or 'Detected from file'}`\n"
             f"🖼️ **Poster:** {poster_ok}  |  📖 **Story:** {story_ok}\n\n"
-            f"👉 _Ab Private Group me movie files forward kar dein — jab tak agla naya link nahi daloge, saari files isi post me judengi!_"
+            f"👉 _Ab Private Group me saari files forward kar dein — jab tak agla naya link nahi daloge, sab isi post me judengi!_"
         ),
         parse_mode="Markdown",
         disable_web_page_preview=True
@@ -981,96 +1038,267 @@ def on_private_group_photo_poster(message):
         pass
 
 
-# 1C. PRIVATE GROUP UPLOAD HANDLER
+# 1C. PRIVATE GROUP UPLOAD HANDLER (STRICT SINGLE-FILE LOCK)
 @bot.message_handler(
     func=is_valid_private_upload,
     content_types=["video", "document", "audio"]
 )
 def on_private_group_upload(message):
-    try:
-        file_name = ""
-        size_bytes = 0
-        if message.document:
-            file_name = message.document.file_name or ""
-            size_bytes = message.document.file_size or 0
-        elif message.video:
-            file_name = message.video.file_name or ""
-            size_bytes = message.video.file_size or 0
-        elif message.audio:
-            file_name = message.audio.file_name or ""
-            size_bytes = message.audio.file_size or 0
-
-        is_apk = file_name.lower().endswith(".apk") or (
-            message.document and (message.document.mime_type or "").lower() == "application/vnd.android.package-archive"
-        )
-
-        clean_msg = bot.copy_message(
-            chat_id=PRIVATE_GROUP_ID,
-            from_chat_id=PRIVATE_GROUP_ID,
-            message_id=message.message_id,
-            caption=""
-        )
+    with UPLOAD_LOCK:
         try:
-            bot.delete_message(PRIVATE_GROUP_ID, message.message_id)
-        except Exception:
-            pass
-        target_id = clean_msg.message_id
+            file_name = ""
+            size_bytes = 0
+            if message.document:
+                file_name = message.document.file_name or ""
+                size_bytes = message.document.file_size or 0
+            elif message.video:
+                file_name = message.video.file_name or ""
+                size_bytes = message.video.file_size or 0
+            elif message.audio:
+                file_name = message.audio.file_name or ""
+                size_bytes = message.audio.file_size or 0
 
-        # ================= ROUTE 1: PREMIUM APK FILE =================
-        if is_apk:
-            if not APK_PUBLIC_CHANNEL_ID:
-                bot.send_message(ADMIN_ID, "⚠️ `APK_PUBLIC_CHANNEL_ID` Render variables me set nahi hai!")
+            is_apk = file_name.lower().endswith(".apk") or (
+                message.document and (message.document.mime_type or "").lower() == "application/vnd.android.package-archive"
+            )
+
+            clean_msg = bot.copy_message(
+                chat_id=PRIVATE_GROUP_ID,
+                from_chat_id=PRIVATE_GROUP_ID,
+                message_id=message.message_id,
+                caption=""
+            )
+            try:
+                bot.delete_message(PRIVATE_GROUP_ID, message.message_id)
+            except Exception:
+                pass
+            target_id = clean_msg.message_id
+
+            # ================= ROUTE 1: PREMIUM APK FILE =================
+            if is_apk:
+                if not APK_PUBLIC_CHANNEL_ID:
+                    bot.send_message(ADMIN_ID, "⚠️ `APK_PUBLIC_CHANNEL_ID` Render variables me set nahi hai!")
+                    return
+
+                raw_cap = message.caption or ""
+                cleaned_body = clean_apk_caption(raw_cap, file_name)
+                first_line_title = cleaned_body.splitlines()[0][:85]
+                size_str = format_bytes(size_bytes)
+
+                apk_doc = {
+                    "item_key": f"apk_{target_id}",
+                    "type": "apk",
+                    "title": first_line_title,
+                    "body": cleaned_body,
+                    "size": size_str,
+                    "file_id": target_id,
+                    "search_text": cleaned_body.lower(),
+                    "updated_at": time.time()
+                }
+
+                apk_post_caption = render_apk_caption(apk_doc, use_shortener=True)
+
+                poster_bytes = None
+                poster_url = ""
+                poster_tg_id = ""
+                if (time.time() - PENDING_APK_POSTER["ts"]) <= 600:
+                    poster_bytes = PENDING_APK_POSTER["bytes"]
+                    poster_url = PENDING_APK_POSTER["url"]
+                    poster_tg_id = PENDING_APK_POSTER["tg_file_id"]
+                    PENDING_APK_POSTER["bytes"] = None
+                    PENDING_APK_POSTER["url"] = ""
+                    PENDING_APK_POSTER["tg_file_id"] = ""
+
+                posted_msg = None
+                saved_tg_photo_id = ""
+
+                if poster_tg_id:
+                    try:
+                        posted_msg = bot.send_photo(
+                            chat_id=APK_PUBLIC_CHANNEL_ID,
+                            photo=poster_tg_id,
+                            caption=apk_post_caption,
+                            parse_mode="HTML"
+                        )
+                    except Exception:
+                        posted_msg = None
+
+                if not posted_msg and poster_bytes:
+                    try:
+                        posted_msg = bot.send_photo(
+                            chat_id=APK_PUBLIC_CHANNEL_ID,
+                            photo=poster_bytes,
+                            caption=apk_post_caption,
+                            parse_mode="HTML"
+                        )
+                    except Exception:
+                        posted_msg = None
+
+                if not posted_msg and poster_url:
+                    try:
+                        posted_msg = bot.send_photo(
+                            chat_id=APK_PUBLIC_CHANNEL_ID,
+                            photo=poster_url,
+                            caption=apk_post_caption,
+                            parse_mode="HTML"
+                        )
+                    except Exception:
+                        posted_msg = None
+
+                if not posted_msg:
+                    posted_msg = bot.send_message(
+                        chat_id=APK_PUBLIC_CHANNEL_ID,
+                        text=apk_post_caption,
+                        parse_mode="HTML",
+                        disable_web_page_preview=True
+                    )
+
+                if posted_msg and posted_msg.photo:
+                    saved_tg_photo_id = posted_msg.photo[-1].file_id
+
+                apk_doc["pub_msg_id"] = posted_msg.message_id
+                apk_doc["poster_file_id"] = saved_tg_photo_id
+                db_upsert_catalog(apk_doc["item_key"], apk_doc)
+
+                bot.send_message(
+                    ADMIN_ID,
+                    f"📱 **Premium APK Auto-Posted!**\n\n"
+                    f"📦 **App:** `{first_line_title}`\n"
+                    f"🆔 **Saved File ID:** `{target_id}`\n"
+                    f"🖼️ **Poster:** `{'Attached ✅' if saved_tg_photo_id else 'Text Only'}`",
+                    parse_mode="Markdown"
+                )
                 return
 
-            raw_cap = message.caption or ""
-            cleaned_body = clean_apk_caption(raw_cap, file_name)
-            first_line_title = cleaned_body.splitlines()[0][:85]
-            size_str = format_bytes(size_bytes)
+            # ================= ROUTE 2: MOVIES & WEB SERIES =================
+            info = parse_uploaded_movie_info(message)
+            base_opt_key = re.sub(r"[^a-z0-9]", "", info["option_label"].lower())
+            opt_key = f"{base_opt_key}_{target_id}"
 
-            apk_doc = {
-                "item_key": f"apk_{target_id}",
-                "type": "apk",
-                "title": first_line_title,
-                "body": cleaned_body,
-                "size": size_str,
+            new_quality_entry = {
+                "label": info["option_label"],
+                "size": info["size_str"],
                 "file_id": target_id,
-                "search_text": cleaned_body.lower(),
+                "rank": info["sort_rank"]
+            }
+
+            # STRICT ACTIVE POST LOCK (MongoDB + RAM)
+            existing_movie = None
+            existing_cl = None
+
+            locked_key = get_active_movie_lock()
+            if locked_key:
+                existing_movie, existing_cl = db_find_one_all({"item_key": locked_key})
+
+            if not existing_movie:
+                existing_movie, existing_cl = find_existing_movie(info)
+
+            if existing_movie and existing_movie.get("pub_msg_id"):
+                qualities = existing_movie.get("qualities", {})
+                slot_to_use = base_opt_key if base_opt_key not in qualities else opt_key
+                qualities[slot_to_use] = new_quality_entry
+                existing_movie["qualities"] = qualities
+
+                html_caption = render_movie_caption(existing_movie, use_shortener=True)
+                pub_msg_id = existing_movie["pub_msg_id"]
+                has_photo = bool(existing_movie.get("poster_file_id"))
+
+                edited_ok = False
+                try:
+                    if has_photo:
+                        bot.edit_message_caption(
+                            chat_id=PUBLIC_CHANNEL_ID,
+                            message_id=pub_msg_id,
+                            caption=html_caption,
+                            parse_mode="HTML"
+                        )
+                    else:
+                        bot.edit_message_text(
+                            chat_id=PUBLIC_CHANNEL_ID,
+                            message_id=pub_msg_id,
+                            text=html_caption,
+                            parse_mode="HTML",
+                            disable_web_page_preview=True
+                        )
+                    edited_ok = True
+                except Exception as edit_err:
+                    bot.send_message(ADMIN_ID, f"⚠️ Post Edit Error: {edit_err}")
+
+                if edited_ok:
+                    existing_cl["catalog"].update_one(
+                        {"_id": existing_movie["_id"]},
+                        {"$set": {"qualities": qualities, "updated_at": time.time()}}
+                    )
+
+                    all_q_list = " | ".join([v["label"] for v in sorted(qualities.values(), key=lambda x: x["rank"])])
+                    bot.send_message(
+                        ADMIN_ID,
+                        f"🔄 **Same Movie Post Updated!**\n\n"
+                        f"🎬 **Movie:** `{existing_movie['title']}`\n"
+                        f"➕ **Added Quality:** `{info['option_label']} [{info['size_str']}]` (ID: `{target_id}`)\n"
+                        f"📦 **All Qualities:** `{all_q_list}`",
+                        parse_mode="Markdown"
+                    )
+                    return
+
+            scraped = None
+            if info["inline_url"]:
+                scraped = scrape_only_given_url(info["inline_url"])
+            elif PENDING_MOVIE_SCRAPE["scraped"] and (time.time() - PENDING_MOVIE_SCRAPE["ts"]) <= 600:
+                scraped = PENDING_MOVIE_SCRAPE["scraped"]
+                PENDING_MOVIE_SCRAPE["scraped"] = None
+                PENDING_MOVIE_SCRAPE["url"] = ""
+
+            if scraped and scraped.get("ok"):
+                display_title = scraped.get("site_name") or f"{info['clean_title']} {info['season_tag']} ({info['year']})".replace("  ", " ").strip()
+                rating_str = scraped.get("rating", "8.4/10")
+                genre_str = scraped.get("genre", "Action, Drama, Thriller")
+                duration_str = scraped.get("duration", "2h 15min")
+                audio_str = scraped.get("language") or (info["file_audio"] if info["file_audio"] else "Hindi")
+                starcast_str = scraped.get("starcast", "")
+                story_str = scraped.get("description", "")
+                poster_bytes = scraped.get("poster_bytes")
+                poster_url = scraped.get("poster_url", "")
+                data_source = "Single Link Scrape ✅"
+            else:
+                display_title = f"{info['clean_title']} {info['season_tag']} ({info['year']}) Bollywood Hindi Movie HD ESub".replace("  ", " ").strip()
+                rating_str = "8.4/10"
+                genre_str = "Action, Drama, Thriller"
+                duration_str = "2h 15min"
+                audio_str = info["file_audio"] if info["file_audio"] else "Hindi"
+                starcast_str = ""
+                story_str = ""
+                poster_bytes = None
+                poster_url = ""
+                data_source = "File Info Only"
+
+            movie_doc = {
+                "item_key": info["movie_key"],
+                "type": "movie",
+                "season_tag": info["season_tag"],
+                "title": display_title,
+                "rating": rating_str,
+                "genre": genre_str,
+                "duration": duration_str,
+                "audio": audio_str,
+                "starcast": starcast_str,
+                "story": story_str,
+                "qualities": {base_opt_key: new_quality_entry},
+                "search_text": f"{display_title}\n{genre_str}\n{starcast_str}\n{story_str}".lower(),
                 "updated_at": time.time()
             }
 
-            apk_post_caption = render_apk_caption(apk_doc, use_shortener=True)
-
-            poster_bytes = None
-            poster_url = ""
-            poster_tg_id = ""
-            if (time.time() - PENDING_APK_POSTER["ts"]) <= 600:
-                poster_bytes = PENDING_APK_POSTER["bytes"]
-                poster_url = PENDING_APK_POSTER["url"]
-                poster_tg_id = PENDING_APK_POSTER["tg_file_id"]
-                PENDING_APK_POSTER["bytes"] = None
-                PENDING_APK_POSTER["url"] = ""
-                PENDING_APK_POSTER["tg_file_id"] = ""
+            html_caption = render_movie_caption(movie_doc, use_shortener=True)
 
             posted_msg = None
             saved_tg_photo_id = ""
 
-            if poster_tg_id:
+            if poster_bytes:
                 try:
                     posted_msg = bot.send_photo(
-                        chat_id=APK_PUBLIC_CHANNEL_ID,
-                        photo=poster_tg_id,
-                        caption=apk_post_caption,
-                        parse_mode="HTML"
-                    )
-                except Exception:
-                    posted_msg = None
-
-            if not posted_msg and poster_bytes:
-                try:
-                    posted_msg = bot.send_photo(
-                        chat_id=APK_PUBLIC_CHANNEL_ID,
+                        chat_id=PUBLIC_CHANNEL_ID,
                         photo=poster_bytes,
-                        caption=apk_post_caption,
+                        caption=html_caption,
                         parse_mode="HTML"
                     )
                 except Exception:
@@ -1079,9 +1307,9 @@ def on_private_group_upload(message):
             if not posted_msg and poster_url:
                 try:
                     posted_msg = bot.send_photo(
-                        chat_id=APK_PUBLIC_CHANNEL_ID,
+                        chat_id=PUBLIC_CHANNEL_ID,
                         photo=poster_url,
-                        caption=apk_post_caption,
+                        caption=html_caption,
                         parse_mode="HTML"
                     )
                 except Exception:
@@ -1089,8 +1317,8 @@ def on_private_group_upload(message):
 
             if not posted_msg:
                 posted_msg = bot.send_message(
-                    chat_id=APK_PUBLIC_CHANNEL_ID,
-                    text=apk_post_caption,
+                    chat_id=PUBLIC_CHANNEL_ID,
+                    text=html_caption,
                     parse_mode="HTML",
                     disable_web_page_preview=True
                 )
@@ -1098,199 +1326,26 @@ def on_private_group_upload(message):
             if posted_msg and posted_msg.photo:
                 saved_tg_photo_id = posted_msg.photo[-1].file_id
 
-            apk_doc["pub_msg_id"] = posted_msg.message_id
-            apk_doc["poster_file_id"] = saved_tg_photo_id
-            db_upsert_catalog(apk_doc["item_key"], apk_doc)
+            movie_doc["pub_msg_id"] = posted_msg.message_id
+            movie_doc["poster_file_id"] = saved_tg_photo_id
+            db_upsert_catalog(info["movie_key"], movie_doc)
+
+            set_active_movie_lock(info["movie_key"])  # <-- MongoDB + RAM dono me lock save
 
             bot.send_message(
                 ADMIN_ID,
-                f"📱 **Premium APK Auto-Posted!**\n\n"
-                f"📦 **App:** `{first_line_title}`\n"
-                f"🆔 **Saved File ID:** `{target_id}`\n"
-                f"🖼️ **Poster:** `{'Attached ✅' if saved_tg_photo_id else 'Text Only'}`",
+                f"🚀 **New Movie Post Created & Locked!**\n\n"
+                f"🎬 **Title:** `{display_title}`\n"
+                f"🎞️ **Quality:** `{info['option_label']} [{info['size_str']}]` (ID: `{target_id}`)\n"
+                f"📡 **Source:** `{data_source}`\n"
+                f"🖼️ **Poster Backup:** `{'Saved ✅' if saved_tg_photo_id else 'None'}`",
                 parse_mode="Markdown"
             )
-            return
-
-        # ================= ROUTE 2: MOVIES & WEB SERIES =================
-        info = parse_uploaded_movie_info(message)
-        base_opt_key = re.sub(r"[^a-z0-9]", "", info["option_label"].lower())
-        opt_key = f"{base_opt_key}_{target_id}"
-
-        new_quality_entry = {
-            "label": info["option_label"],
-            "size": info["size_str"],
-            "file_id": target_id,
-            "rank": info["sort_rank"]
-        }
-
-        # ================= STRICT ACTIVE POST LOCK =================
-        existing_movie = None
-        existing_cl = None
-
-        # 1. Agar abhi koi active movie post locked hai (naya scrape link nahi aaya hai)
-        if ACTIVE_MOVIE_STATE.get("item_key"):
-            existing_movie, existing_cl = db_find_one_all({"item_key": ACTIVE_MOVIE_STATE["item_key"]})
-
-        # 2. Fallback: agar bot abhi restart hua ho aur lock khali ho, tab normal match check kare
-        if not existing_movie:
-            existing_movie, existing_cl = find_existing_movie(info)
-
-        if existing_movie and existing_movie.get("pub_msg_id"):
-            qualities = existing_movie.get("qualities", {})
-            slot_to_use = base_opt_key if base_opt_key not in qualities else opt_key
-            qualities[slot_to_use] = new_quality_entry
-            existing_movie["qualities"] = qualities
-
-            html_caption = render_movie_caption(existing_movie, use_shortener=True)
-            pub_msg_id = existing_movie["pub_msg_id"]
-            has_photo = bool(existing_movie.get("poster_file_id"))
-
-            edited_ok = False
+        except Exception as e:
             try:
-                if has_photo:
-                    bot.edit_message_caption(
-                        chat_id=PUBLIC_CHANNEL_ID,
-                        message_id=pub_msg_id,
-                        caption=html_caption,
-                        parse_mode="HTML"
-                    )
-                else:
-                    bot.edit_message_text(
-                        chat_id=PUBLIC_CHANNEL_ID,
-                        message_id=pub_msg_id,
-                        text=html_caption,
-                        parse_mode="HTML",
-                        disable_web_page_preview=True
-                    )
-                edited_ok = True
-            except Exception as edit_err:
-                bot.send_message(ADMIN_ID, f"⚠️ Post Edit Error: {edit_err}")
-
-            if edited_ok:
-                existing_cl["catalog"].update_one(
-                    {"_id": existing_movie["_id"]},
-                    {"$set": {"qualities": qualities, "updated_at": time.time()}}
-                )
-
-                all_q_list = " | ".join([v["label"] for v in sorted(qualities.values(), key=lambda x: x["rank"])])
-                bot.send_message(
-                    ADMIN_ID,
-                    f"🔄 **Same Movie Post Updated!**\n\n"
-                    f"🎬 **Movie:** `{existing_movie['title']}`\n"
-                    f"➕ **Added Quality:** `{info['option_label']} [{info['size_str']}]` (ID: `{target_id}`)\n"
-                    f"📦 **All Qualities:** `{all_q_list}`",
-                    parse_mode="Markdown"
-                )
-                return
-
-        scraped = None
-        if info["inline_url"]:
-            scraped = scrape_only_given_url(info["inline_url"])
-        elif PENDING_MOVIE_SCRAPE["scraped"] and (time.time() - PENDING_MOVIE_SCRAPE["ts"]) <= 600:
-            scraped = PENDING_MOVIE_SCRAPE["scraped"]
-            PENDING_MOVIE_SCRAPE["scraped"] = None
-            PENDING_MOVIE_SCRAPE["url"] = ""
-
-        if scraped and scraped.get("ok"):
-            display_title = scraped.get("site_name") or f"{info['clean_title']} {info['season_tag']} ({info['year']})".replace("  ", " ").strip()
-            rating_str = scraped.get("rating", "8.4/10")
-            genre_str = scraped.get("genre", "Action, Drama, Thriller")
-            duration_str = scraped.get("duration", "2h 15min")
-            audio_str = scraped.get("language") or (info["file_audio"] if info["file_audio"] else "Hindi")
-            starcast_str = scraped.get("starcast", "")
-            story_str = scraped.get("description", "")
-            poster_bytes = scraped.get("poster_bytes")
-            poster_url = scraped.get("poster_url", "")
-            data_source = "Single Link Scrape ✅"
-        else:
-            display_title = f"{info['clean_title']} {info['season_tag']} ({info['year']}) Bollywood Hindi Movie HD ESub".replace("  ", " ").strip()
-            rating_str = "8.4/10"
-            genre_str = "Action, Drama, Thriller"
-            duration_str = "2h 15min"
-            audio_str = info["file_audio"] if info["file_audio"] else "Hindi"
-            starcast_str = ""
-            story_str = ""
-            poster_bytes = None
-            poster_url = ""
-            data_source = "File Info Only"
-
-        movie_doc = {
-            "item_key": info["movie_key"],
-            "type": "movie",
-            "season_tag": info["season_tag"],
-            "title": display_title,
-            "rating": rating_str,
-            "genre": genre_str,
-            "duration": duration_str,
-            "audio": audio_str,
-            "starcast": starcast_str,
-            "story": story_str,
-            "qualities": {base_opt_key: new_quality_entry},
-            "search_text": f"{display_title}\n{genre_str}\n{starcast_str}\n{story_str}".lower(),
-            "updated_at": time.time()
-        }
-
-        html_caption = render_movie_caption(movie_doc, use_shortener=True)
-
-        posted_msg = None
-        saved_tg_photo_id = ""
-
-        if poster_bytes:
-            try:
-                posted_msg = bot.send_photo(
-                    chat_id=PUBLIC_CHANNEL_ID,
-                    photo=poster_bytes,
-                    caption=html_caption,
-                    parse_mode="HTML"
-                )
+                bot.send_message(ADMIN_ID, f"⚠️ Auto-Post Error: {e}")
             except Exception:
-                posted_msg = None
-
-        if not posted_msg and poster_url:
-            try:
-                posted_msg = bot.send_photo(
-                    chat_id=PUBLIC_CHANNEL_ID,
-                    photo=poster_url,
-                    caption=html_caption,
-                    parse_mode="HTML"
-                )
-            except Exception:
-                posted_msg = None
-
-        if not posted_msg:
-            posted_msg = bot.send_message(
-                chat_id=PUBLIC_CHANNEL_ID,
-                text=html_caption,
-                parse_mode="HTML",
-                disable_web_page_preview=True
-            )
-
-        if posted_msg and posted_msg.photo:
-            saved_tg_photo_id = posted_msg.photo[-1].file_id
-
-        movie_doc["pub_msg_id"] = posted_msg.message_id
-        movie_doc["poster_file_id"] = saved_tg_photo_id
-        db_upsert_catalog(info["movie_key"], movie_doc)
-
-        # Is nayi post ko lock karein taaki agli saari files isi me juden
-        ACTIVE_MOVIE_STATE["item_key"] = info["movie_key"]
-        ACTIVE_MOVIE_STATE["ts"] = time.time()
-
-        bot.send_message(
-            ADMIN_ID,
-            f"🚀 **New Movie Post Created & Locked!**\n\n"
-            f"🎬 **Title:** `{display_title}`\n"
-            f"🎞️ **Quality:** `{info['option_label']} [{info['size_str']}]` (ID: `{target_id}`)\n"
-            f"📡 **Source:** `{data_source}`\n"
-            f"🖼️ **Poster Backup:** `{'Saved ✅' if saved_tg_photo_id else 'None'}`",
-            parse_mode="Markdown"
-        )
-    except Exception as e:
-        try:
-            bot.send_message(ADMIN_ID, f"⚠️ Auto-Post Error: {e}")
-        except Exception:
-            pass
+                pass
 
 
 # ================= DISASTER RECOVERY COMMAND: /restore =================

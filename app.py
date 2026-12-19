@@ -772,17 +772,47 @@ def render_movie_caption(movie_doc: dict, use_shortener: bool = True) -> str:
 
     sorted_items = sorted(qualities_dict.values(), key=lambda x: x.get("rank", 99))
 
-    links_lines = []
+    # Grouped formatting: Part-01 / Part-02 headings alag, aur qualities unke neeche
+    links_blocks = []
+    grouped_parts = {}
+    part_order = []
+
     for item in sorted_items:
-        lbl = html_escape(item["label"])
+        raw_lbl = item["label"]
         sz = html_escape(item["size"])
         fresh_link = build_dynamic_download_link(item["file_id"], use_shortener=use_shortener)
-        links_lines.append(
-            f"🔹 <b>{lbl} [{sz}]</b>\n"
-            f"  👉 <a href=\"{html_escape(fresh_link)}\"><b>Download Now</b></a>"
-        )
 
-    links_block = "\n\n".join(links_lines)
+        if " • " in raw_lbl:
+            p_head, q_only = raw_lbl.split(" • ", 1)
+            p_head = p_head.strip()
+            q_only = q_only.strip()
+        else:
+            p_head = ""
+            q_only = raw_lbl.strip()
+
+        if p_head not in grouped_parts:
+            grouped_parts[p_head] = []
+            part_order.append(p_head)
+
+        if p_head:
+            grouped_parts[p_head].append(
+                f"🔹 • <b>{html_escape(q_only)} [{sz}]</b>\n"
+                f"  👉 <a href=\"{html_escape(fresh_link)}\"><b>Download Now</b></a>"
+            )
+        else:
+            grouped_parts[p_head].append(
+                f"🔹 <b>{html_escape(q_only)} [{sz}]</b>\n"
+                f"  👉 <a href=\"{html_escape(fresh_link)}\"><b>Download Now</b></a>"
+            )
+
+    for p_head in part_order:
+        items_text = "\n\n".join(grouped_parts[p_head])
+        if p_head:
+            links_blocks.append(f"⭐ <b>{html_escape(p_head)}</b>👇\n\n{items_text}")
+        else:
+            links_blocks.append(items_text)
+
+    links_block = "\n\n\n".join(links_blocks)
 
     starcast_block = ""
     if starcast_str:

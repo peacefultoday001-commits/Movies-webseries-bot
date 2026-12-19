@@ -45,7 +45,7 @@ APK_PUBLIC_CHANNEL_LINK = os.environ.get("APK_PUBLIC_CHANNEL_LINK", "https://t.m
 APK_PUBLIC_CHANNEL_USERNAME = os.environ.get("APK_PUBLIC_CHANNEL_USERNAME", "@premium_apk_files").strip()
 
 AUTO_DELETE_SECONDS = 6 * 3600  # 6 Hours
-TOKEN_XOR_KEY = 739157  # Numeric obfuscation key for ultra-short links
+TOKEN_XOR_KEY = 739157  # Numeric obfuscation key for ultra-short links (NEVER CHANGE)
 # ================================================================
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=4)
@@ -174,7 +174,7 @@ def get_random_post_url_for_site(site_base: str) -> str:
     return site_base
 
 
-# ================= ULTRA-SHORT 5-CHAR MASKED LINK =================
+# ================= ULTRA-SHORT 5-CHAR MASKED LINK (FIXED) =================
 def to_base36(num: int) -> str:
     chars = "0123456789abcdefghijklmnopqrstuvwxyz"
     if num == 0:
@@ -370,7 +370,21 @@ def render_apk_caption(doc: dict, use_shortener: bool = True) -> str:
     )
 
 
-# ================= SINGLE-URL MOVIE SCRAPER & RENDERER =================
+# ================= STORY CLEANER & SINGLE-URL MOVIE SCRAPER =================
+def clean_scraped_story(text: str, domain_host: str = "") -> str:
+    if not text:
+        return ""
+    if domain_host:
+        text = re.sub(re.escape(domain_host), "", text, flags=re.I)
+    junk_split = re.compile(
+        r"\b(Download\s+this\s+movie|Download\s+\d{3,4}p|Screenshot|More\s+from|View\s+details|Watch\s+Online|Click\s+here\s+to\s+download)\b",
+        re.I
+    )
+    text = junk_split.split(text, maxsplit=1)[0]
+    text = re.sub(r"\s{2,}", " ", text).strip(" .-|")
+    return text
+
+
 def extract_field_by_label(lines: list, label_pattern: str, multiline: bool = False) -> str:
     stop_labels = re.compile(
         r"^(?:NAME|MOVIE\s*NAME|TITLE|GENRE|GENRES|DURATION|RUNTIME|RELEASE\s*YEAR|YEAR|LANGUAGE|AUDIO|SIZE|QUALITY|STARCAST|STAR\s*CAST|CAST|DESCRIPTION|STORYLINE|SYNOPSIS|PLOT|STORY|DOWNLOAD)\s*[:\-–]",
@@ -481,8 +495,7 @@ def scrape_only_given_url(page_url: str) -> dict:
         if rating and "/10" not in rating and re.match(r"^\d+(\.\d+)?$", rating):
             rating = f"{rating}/10"
 
-        if domain_host and description:
-            description = re.sub(re.escape(domain_host), "", description, flags=re.I).strip()
+        description = clean_scraped_story(description, domain_host)
 
         return {
             "ok": True,
@@ -501,8 +514,62 @@ def scrape_only_given_url(page_url: str) -> dict:
         return {"ok": False, "error": str(e)}
 
 
-QUALITY_ORDER = {"480p": 1, "720p": 2, "1080p": 3, "2160p": 4, "4K": 5, "HD": 6}
+# ================= SMART UNLIMITED QUALITY PARSER (FILENAME + CAPTION) =================
+QUALITY_ORDER = {
+    "144p": 1, "240p": 2, "360p": 3, "420p": 4, "480p": 5,
+    "540p": 6, "576p": 7, "720p": 8, "1080p": 9, "1440p": 10,
+    "2160p": 11, "4K": 12, "HD": 13
+}
 STOPWORDS = {"the", "a", "an", "of", "in", "on", "at", "to", "for", "and", "or", "is", "movie", "full", "hd", "hindi", "bollywood", "dubbed", "esub", "esubs"}
+
+
+def extract_quality_from_text(text: str) -> tuple:
+    """
+    File name ya caption se koi bhi quality detect karta hai:
+    144p, 240p, 360p, 420p HEVC, 480p, 720p HD, 1080p HD, 2160p, 4K, WEB-DL, etc.
+    """
+    if not text:
+        return "HD", 13
+
+    # 144p, 240p, 420p, 720pHD, 1080pHD, 4K, UHD sab pakdega
+    res_match = re.search(r"(?:^|\b|[^a-zA-Z0-9])(144|240|360|420|480|540|576|720|1080|1440|2160)p?(?:HD|hd)?(?:\b|[^a-zA-Z0-9]|$)|\b(4K|UHD)\b", text, flags=re.I)
+    extra_match = re.search(r"\b(HEVC|x265|x264|10Bit|WEB-DL|WEBRip|HDRip|BluRay|BDRip|HDTC|HDCam|CamRip|PreDVD|HQ-HDTC|HQ)\b", text, flags=re.I)
+
+    base_q = ""
+    rank = 13
+    if res_match:
+        num = res_match.group(1)
+        uhd = res_match.group(2)
+        if uhd or num == "2160":
+            base_q = "4K"
+            rank = 12
+        elif num:
+            base_q = f"{num}p"
+            rank = QUALITY_ORDER.get(base_q, 13)
+
+    extra_tag = ""
+    if extra_match:
+        raw_ext = extra_match.group(1).lower()
+        if raw_ext in ("hevc", "x265"):
+            extra_tag = "HEVC"
+        elif raw_ext == "10bit":
+            extra_tag = "10Bit"
+        elif raw_ext == "web-dl":
+            extra_tag = "WEB-DL"
+        elif raw_ext == "bluray":
+            extra_tag = "BluRay"
+        elif raw_ext == "hdrip":
+            extra_tag = "HDRip"
+        else:
+            extra_tag = extra_match.group(1).upper()
+
+    if base_q and extra_tag:
+        return f"{base_q} {extra_tag}", rank
+    if base_q:
+        return base_q, rank
+    if extra_tag:
+        return extra_tag, 13
+    return "HD", 13
 
 
 def get_core_words(title: str) -> list:
@@ -547,31 +614,27 @@ def parse_uploaded_movie_info(message) -> dict:
     caption_line = caption_no_url.splitlines()[0].strip() if caption_no_url else ""
 
     source_text = raw_name if raw_name else (caption_line if caption_line else "Latest Movie Release")
+    combined_for_quality = f"{raw_name} {caption_no_url}"
 
     base_name = re.sub(r"\.(mkv|mp4|avi|mov|webm|zip|rar)$", "", source_text, flags=re.IGNORECASE)
     spaced = re.sub(r"[._]+", " ", base_name).strip()
 
-    year_match = re.search(r"\b(19\d{2}|20\d{2})\b", spaced)
+    year_match = re.search(r"\b(19\d{2}|20\d{2})\b", f"{spaced} {caption_no_url}")
     year = year_match.group(1) if year_match else "2026"
 
-    season_match = re.search(r"\b(?:S|Season\s*)0?(\d{1,2})\b", spaced, flags=re.IGNORECASE)
-    ep_match = re.search(r"\b(?:E|Ep|Episode\s*)0?(\d{1,3})\b", spaced, flags=re.IGNORECASE)
+    season_match = re.search(r"\b(?:S|Season\s*)0?(\d{1,2})\b", combined_for_quality, flags=re.IGNORECASE)
+    ep_match = re.search(r"\b(?:E|Ep|Episode\s*)0?(\d{1,3})\b", combined_for_quality, flags=re.IGNORECASE)
 
     season_tag = f"Season {season_match.group(1)}" if season_match else ""
     ep_tag = f"Ep {ep_match.group(1)}" if ep_match else ""
 
-    q_match = re.search(r"\b(480p|720p|1080p|2160p|4K)\b", spaced, flags=re.IGNORECASE)
-    if q_match:
-        q_val = q_match.group(1)
-        quality_label = "4K" if q_val.lower() in ("4k", "2160p") else q_val.lower()
-    else:
-        quality_label = "HD"
+    quality_label, q_rank = extract_quality_from_text(combined_for_quality)
 
-    langs = re.findall(r"\b(Hindi|English|Tamil|Telugu|Kannada|Malayalam|Dual Audio|Multi Audio|ESubs)\b", spaced, flags=re.IGNORECASE)
+    langs = re.findall(r"\b(Hindi|English|Tamil|Telugu|Kannada|Malayalam|Dual Audio|Multi Audio|ESubs)\b", combined_for_quality, flags=re.IGNORECASE)
     file_audio = " + ".join(dict.fromkeys([l.title() for l in langs]))
 
     clean_title = re.split(
-        r"\b(19\d{2}|20\d{2}|S\d{1,2}|Season|E\d{1,2}|Episode|480p|720p|1080p|2160p|4K|WEB-DL|HDRip|BluRay|Hindi|Dual|ESubs|Bollywood)\b",
+        r"\b(19\d{2}|20\d{2}|S\d{1,2}|Season|E\d{1,2}|Episode|144p|240p|360p|420p|480p|540p|720p|1080p|2160p|4K|WEB-DL|HDRip|BluRay|HEVC|x264|x265|Hindi|Dual|ESubs|Bollywood)\b",
         spaced,
         maxsplit=1,
         flags=re.IGNORECASE
@@ -586,10 +649,10 @@ def parse_uploaded_movie_info(message) -> dict:
     size_str = format_bytes(size_bytes)
     if ep_tag:
         option_label = f"{ep_tag} • {quality_label}"
-        sort_rank = (int(ep_match.group(1)) * 10) + QUALITY_ORDER.get(quality_label, 6)
+        sort_rank = (int(ep_match.group(1)) * 20) + q_rank
     else:
         option_label = quality_label
-        sort_rank = QUALITY_ORDER.get(quality_label, 6)
+        sort_rank = q_rank
 
     return {
         "clean_title": clean_title,
@@ -621,6 +684,24 @@ def find_existing_movie(info: dict):
     return None, None
 
 
+# ================= AUTO SEO HASHTAGS & CAPTION RENDERER =================
+def build_seo_hashtags(title: str, genre: str = "", audio: str = "") -> str:
+    tags = []
+    title_clean = re.sub(r"\(.*?\)", "", title)
+    title_slug = re.sub(r"[^a-zA-Z0-9]", "", title_clean.split("Bollywood")[0].split("Hindi")[0].strip())[:24]
+    if title_slug and len(title_slug) >= 3:
+        tags.append(f"#{title_slug}")
+
+    tags.append("#NewHindiMovies")
+    tags.append("#Movies2026")
+    if "series" in title.lower() or "season" in title.lower():
+        tags.append("#WebSeries")
+    if "south" in title.lower() or "tamil" in audio.lower() or "telugu" in audio.lower():
+        tags.append("#SouthHindiDubbed")
+    tags.append("#FullHD")
+    return " ".join(dict.fromkeys(tags[:6]))
+
+
 def render_movie_caption(movie_doc: dict, use_shortener: bool = True) -> str:
     display_title = movie_doc["title"]
     rating_str = movie_doc.get("rating", "8.4/10")
@@ -628,7 +709,7 @@ def render_movie_caption(movie_doc: dict, use_shortener: bool = True) -> str:
     audio_str = movie_doc.get("audio", "Hindi")
     duration_str = movie_doc.get("duration", "2h 15min")
     starcast_str = movie_doc.get("starcast", "")
-    story_str = movie_doc.get("story", "")
+    story_str = clean_scraped_story(movie_doc.get("story", ""))
     qualities_dict = movie_doc.get("qualities", {})
 
     sorted_items = sorted(qualities_dict.values(), key=lambda x: x.get("rank", 99))
@@ -658,6 +739,7 @@ def render_movie_caption(movie_doc: dict, use_shortener: bool = True) -> str:
     guide_url = html_escape(HOW_TO_DOWNLOAD_LINK if HOW_TO_DOWNLOAD_LINK else PUBLIC_CHANNEL_LINK)
     main_ch_url = html_escape(PUBLIC_CHANNEL_LINK)
     backup_ch_url = html_escape(BACKUP_CHANNEL_LINK)
+    hashtags_line = build_seo_hashtags(display_title, genre_str, audio_str)
 
     return (
         f"🔥 <b>NEW EXCLUSIVE RELEASE • HD PRINT</b> 🔥\n"
@@ -679,7 +761,8 @@ def render_movie_caption(movie_doc: dict, use_shortener: bool = True) -> str:
         f"📢 <b>Main Channel:</b>👇\n"
         f"<a href=\"{main_ch_url}\"><b>{PUBLIC_CHANNEL_USERNAME}</b></a>\n\n"
         f"🛡️ <b>Backup Channel:</b>👇\n"
-        f"<a href=\"{backup_ch_url}\"><b>{BACKUP_CHANNEL_USERNAME}</b></a>"
+        f"<a href=\"{backup_ch_url}\"><b>{BACKUP_CHANNEL_USERNAME}</b></a>\n\n"
+        f"{html_escape(hashtags_line)}"
     )
 # ==========================================================================
 

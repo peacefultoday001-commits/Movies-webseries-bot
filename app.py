@@ -129,6 +129,7 @@ def db_upsert_catalog(item_key: str, doc_data: dict):
 
 
 PENDING_MOVIE_SCRAPE = {"url": "", "scraped": None, "ts": 0.0}
+ACTIVE_MOVIE_STATE = {"item_key": "", "ts": 0.0}  # <-- Strict active post lock
 PENDING_APK_POSTER = {"url": "", "bytes": None, "tg_file_id": "", "ts": 0.0}
 POST_URL_CACHE = {}
 
@@ -531,7 +532,6 @@ def extract_quality_from_text(text: str) -> tuple:
     if not text:
         return "HD", 13
 
-    # 144p, 240p, 420p, 720pHD, 1080pHD, 4K, UHD sab pakdega
     res_match = re.search(r"(?:^|\b|[^a-zA-Z0-9])(144|240|360|420|480|540|576|720|1080|1440|2160)p?(?:HD|hd)?(?:\b|[^a-zA-Z0-9]|$)|\b(4K|UHD)\b", text, flags=re.I)
     extra_match = re.search(r"\b(HEVC|x265|x264|10Bit|WEB-DL|WEBRip|HDRip|BluRay|BDRip|HDTC|HDCam|CamRip|PreDVD|HQ-HDTC|HQ)\b", text, flags=re.I)
 
@@ -933,6 +933,8 @@ def on_private_group_link_message(message):
     PENDING_MOVIE_SCRAPE["url"] = raw_link
     PENDING_MOVIE_SCRAPE["scraped"] = scraped
     PENDING_MOVIE_SCRAPE["ts"] = time.time()
+    ACTIVE_MOVIE_STATE["item_key"] = ""  # <-- Naya link aate hi purana lock tootega aur nayi post banegi
+    ACTIVE_MOVIE_STATE["ts"] = 0.0
 
     poster_ok = "Yes ✅" if (scraped.get("poster_bytes") or scraped.get("poster_url")) else "No ⚠️"
     story_ok = "Yes ✅" if scraped.get("description") else "No ⚠️"
@@ -944,7 +946,7 @@ def on_private_group_link_message(message):
             f"✅ **Movie Link Scraped & Ready!**\n\n"
             f"🎬 **Title:** `{scraped.get('site_name') or 'Detected from file'}`\n"
             f"🖼️ **Poster:** {poster_ok}  |  📖 **Story:** {story_ok}\n\n"
-            f"👉 _Ab 10 minute ke andar Private Group me movie files forward kar dein!_"
+            f"👉 _Ab Private Group me movie files forward kar dein — jab tak agla naya link nahi daloge, saari files isi post me judengi!_"
         ),
         parse_mode="Markdown",
         disable_web_page_preview=True
@@ -1122,7 +1124,17 @@ def on_private_group_upload(message):
             "rank": info["sort_rank"]
         }
 
-        existing_movie, existing_cl = find_existing_movie(info)
+        # ================= STRICT ACTIVE POST LOCK =================
+        existing_movie = None
+        existing_cl = None
+
+        # 1. Agar abhi koi active movie post locked hai (naya scrape link nahi aaya hai)
+        if ACTIVE_MOVIE_STATE.get("item_key"):
+            existing_movie, existing_cl = db_find_one_all({"item_key": ACTIVE_MOVIE_STATE["item_key"]})
+
+        # 2. Fallback: agar bot abhi restart hua ho aur lock khali ho, tab normal match check kare
+        if not existing_movie:
+            existing_movie, existing_cl = find_existing_movie(info)
 
         if existing_movie and existing_movie.get("pub_msg_id"):
             qualities = existing_movie.get("qualities", {})
@@ -1261,9 +1273,13 @@ def on_private_group_upload(message):
         movie_doc["poster_file_id"] = saved_tg_photo_id
         db_upsert_catalog(info["movie_key"], movie_doc)
 
+        # Is nayi post ko lock karein taaki agli saari files isi me juden
+        ACTIVE_MOVIE_STATE["item_key"] = info["movie_key"]
+        ACTIVE_MOVIE_STATE["ts"] = time.time()
+
         bot.send_message(
             ADMIN_ID,
-            f"🚀 **New Movie Post Created!**\n\n"
+            f"🚀 **New Movie Post Created & Locked!**\n\n"
             f"🎬 **Title:** `{display_title}`\n"
             f"🎞️ **Quality:** `{info['option_label']} [{info['size_str']}]` (ID: `{target_id}`)\n"
             f"📡 **Source:** `{data_source}`\n"

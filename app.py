@@ -799,7 +799,7 @@ def render_movie_caption(movie_doc: dict, use_shortener: bool = True) -> str:
     backup_ch_url = html_escape(BACKUP_CHANNEL_LINK)
     hashtags_line = build_seo_hashtags(display_title, genre_str, audio_str)
 
-    return (
+    full_caption = (
         f"🔥 <b>NEW EXCLUSIVE RELEASE • HD PRINT</b> 🔥\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
         f"🎬 <b>{html_escape(display_title)}</b>\n"
@@ -822,6 +822,13 @@ def render_movie_caption(movie_doc: dict, use_shortener: bool = True) -> str:
         f"<a href=\"{backup_ch_url}\"><b>{BACKUP_CHANNEL_USERNAME}</b></a>\n\n"
         f"{html_escape(hashtags_line)}"
     )
+
+    # Telegram 1024-char photo caption limit safety guard
+    if len(full_caption) > 1020 and story_block:
+        full_caption = full_caption.replace(story_block, "")
+    if len(full_caption) > 1020 and starcast_block:
+        full_caption = full_caption.replace(starcast_block, "")
+    return full_caption
 # ==========================================================================
 
 
@@ -1239,7 +1246,7 @@ def on_private_group_upload(message):
                         f"📦 **All Qualities:** `{all_q_list}`",
                         parse_mode="Markdown"
                     )
-                    return
+                return  # <-- Strictly return so duplicate post is never created
 
             scraped = None
             if info["inline_url"]:
